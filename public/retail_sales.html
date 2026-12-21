@@ -23,6 +23,7 @@
 
     <link rel="stylesheet" href="css/layout.css">
     <link rel="stylesheet" href="css/orders.css">
+    <link rel="stylesheet" href="css/thermal-receipt.css">
     <style>
         .top-nav {
             display: flex; justify-content: space-between; align-items: center;
@@ -352,6 +353,42 @@
         </div>
     </div>
 
+    <!-- ── Thermal Receipt Preview Modal (معاينة الريسيت الحراري) ── -->
+    <div id="thermal-receipt-modal" class="thermal-preview-overlay" onclick="if(event.target===this)closeReceiptPreviewModal()">
+        <div class="thermal-preview-card">
+            <div class="thermal-preview-header">
+                <h3 style="margin: 0; font-size: 1.15rem; color: #0f172a; display: flex; align-items: center; gap: 8px;">
+                    <i class="fa-solid fa-receipt" style="color: #0f172a;"></i>
+                    <span>معاينة الريسيت الحراري</span>
+                </h3>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <button type="button" id="btn-thermal-width-toggle" class="btn-paper-toggle" onclick="toggleThermalPaperWidth()" title="تبديل مقاس الورق (80mm / 58mm)">80mm</button>
+                    <button type="button" onclick="closeReceiptPreviewModal()" style="background: none; border: none; font-size: 1.5rem; color: #64748b; cursor: pointer; line-height: 1;" title="إغلاق">&times;</button>
+                </div>
+            </div>
+            <div class="thermal-preview-body">
+                <div class="thermal-paper-frame">
+                    <div id="thermal-receipt-preview"></div>
+                </div>
+            </div>
+            <div class="thermal-preview-actions">
+                <button type="button" id="btn-print-thermal-receipt" class="btn-thermal-print" onclick="printThermalReceipt()">
+                    <i class="fa-solid fa-print"></i> طباعة الريسيت (Print)
+                </button>
+                <button type="button" id="btn-print-thermal-direct" class="btn-paper-toggle" onclick="printThermalDirectFallback()" title="طباعة مباشرة / PDF">
+                    PDF / مباشر
+                </button>
+                <button type="button" id="btn-close-thermal-receipt" class="btn-thermal-close" onclick="closeReceiptPreviewModal()">
+                    <i class="fa-solid fa-plus"></i> إغلاق / بيع جديدة
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Dedicated Print-Only Root (direct child of body for clean @media print isolation) -->
+    <div id="thermal-receipt-print-root"></div>
+
+    <script src="js/thermalReceipt.js"></script>
     <script src="js/retail.js"></script>
 </body>
 

@@ -164,18 +164,23 @@ exports.updateStatus = async (req, res) => {
                 if (!srcBatch.length) throw new Error('Source batch missing');
 
                 const [existing] = await conn.execute(
-                    'SELECT id FROM warehouse_inventory WHERE product_id = $1 AND branch_id = $2 AND batch_number = $3',
-                    [item.item_id, transfer.destination_branch_id, srcBatch[0].batch_number]
+                    `SELECT id FROM warehouse_inventory
+                     WHERE warehouse_id = $1 AND product_id = $2 AND branch_id = $3
+                       AND batch_number IS NOT DISTINCT FROM $4::varchar
+                       AND expiry_date IS NOT DISTINCT FROM $5::date
+                       AND COALESCE(unit_price, 0.00) = COALESCE($6::numeric, 0.00)
+                     ORDER BY id ASC LIMIT 1 FOR UPDATE`,
+                    [destWarehouseId, item.item_id, transfer.destination_branch_id, srcBatch[0].batch_number || null, srcBatch[0].expiry_date || null, parseFloat(srcBatch[0].unit_price) || 0]
                 );
 
                 let destBatchId;
                 if (existing.length) {
                     destBatchId = existing[0].id;
-                    await conn.execute('UPDATE warehouse_inventory SET current_stock = current_stock + $1 WHERE id = $2', [item.quantity, destBatchId]);
+                    await conn.execute('UPDATE warehouse_inventory SET current_stock = current_stock + $1, initial_stock = initial_stock + $1 WHERE id = $2', [item.quantity, destBatchId]);
                 } else {
                     const [newBatch] = await conn.execute(
-                        'INSERT INTO warehouse_inventory (warehouse_id, product_id, batch_number, expiry_date, current_stock, unit_price, branch_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
-                        [destWarehouseId, item.item_id, srcBatch[0].batch_number, srcBatch[0].expiry_date, item.quantity, srcBatch[0].unit_price, transfer.destination_branch_id]
+                        'INSERT INTO warehouse_inventory (warehouse_id, product_id, batch_number, expiry_date, current_stock, initial_stock, unit_price, branch_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id',
+                        [destWarehouseId, item.item_id, srcBatch[0].batch_number, srcBatch[0].expiry_date, item.quantity, item.quantity, srcBatch[0].unit_price, transfer.destination_branch_id]
                     );
                     destBatchId = newBatch.insertId || newBatch[0]?.id;
                 }

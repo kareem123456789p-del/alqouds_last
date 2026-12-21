@@ -154,22 +154,26 @@ describe('POST /api/warehouse', () => {
   test('always lands in the caller branch even when the body says otherwise', async () => {
     const wh = await loginAs('wh1');
     const res = await wh.post('/api/warehouse').send({
-      name: 'QA Branch WH', location: 'loc', capacity: 123, branch_id: 2,
+      name: 'QA Branch WH', location: 'loc', branch_id: 2,
     });
     expect(res.status).toBe(201);
     expect(res.body.data.branch).toBeUndefined();
+    expect(res.body.data.capacity).toBeUndefined();
 
     const row = await one('SELECT * FROM warehouses WHERE name = $1', ['QA Branch WH']);
     expect(Number(row.branch_id)).toBe(1);
-    expect(Number(row.capacity)).toBe(123);
+    expect(row.capacity).toBeUndefined();
   });
 
-  test('defaults capacity when omitted', async () => {
+  test('creates warehouse cleanly without capacity (e.g. Arabic warehouse name)', async () => {
     const wh = await loginAs('wh1');
-    const res = await wh.post('/api/warehouse').send({ name: 'QA Default Capacity' });
+    const res = await wh.post('/api/warehouse').send({ name: 'النفق', location: 'اسوان - النفق' });
     expect(res.status).toBe(201);
-    const row = await one('SELECT * FROM warehouses WHERE name = $1', ['QA Default Capacity']);
-    expect(Number(row.capacity)).toBe(10000);
+    expect(res.body.data.name).toBe('النفق');
+    expect(res.body.data.capacity).toBeUndefined();
+    const row = await one('SELECT * FROM warehouses WHERE name = $1', ['النفق']);
+    expect(row.location).toBe('اسوان - النفق');
+    expect(row.capacity).toBeUndefined();
   });
 });
 
@@ -181,23 +185,23 @@ describe('PUT /api/warehouse/:id', () => {
     expect(res.body.error).toMatch(/MANAGE_WAREHOUSES_EDIT/);
   });
 
-  test('updates a warehouse in the caller branch', async () => {
+  test('updates a warehouse in the caller branch without capacity', async () => {
     const wh = await loginAs('wh1');
     const res = await wh.put('/api/warehouse/1').send({
-      name: 'QA Updated WH', location: 'New loc', capacity: 777,
+      name: 'النفق', location: 'New loc',
     });
     expect(res.status).toBe(200);
     const row = await one('SELECT * FROM warehouses WHERE id = 1');
-    expect(row.name).toBe('QA Updated WH');
+    expect(row.name).toBe('النفق');
     expect(row.location).toBe('New loc');
-    expect(Number(row.capacity)).toBe(777);
+    expect(row.capacity).toBeUndefined();
   });
 
   test(
     'a branch-2 warehouse id must return 404, not silent success @known-bug B-BUG-4',
     async () => {
       const wh = await loginAs('wh1');
-      const res = await wh.put('/api/warehouse/3').send({ name: 'Hacked', location: 'x', capacity: 1 });
+      const res = await wh.put('/api/warehouse/3').send({ name: 'Hacked', location: 'x' });
       // actual: 200 {"success":true}; warehouse 3 is untouched.
       expect(res.status).toBe(404);
     },

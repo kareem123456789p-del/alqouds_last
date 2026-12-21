@@ -322,7 +322,6 @@ erDiagram
 - `id` (SERIAL, PK): Warehouse ID.
 - `name` (VARCHAR 100): Storage facility name.
 - `location` (VARCHAR 255): Facility zone / physical address.
-- `capacity` (INT, default 10000): Maximum item capacity.
 - `branch_id` (INT, FK -> `branches.id`).
 
 #### 7. `local_suppliers` & `supplier_transactions`
@@ -616,11 +615,11 @@ The Analytics Engine (`analyticsController.js`) serves executive KPI summaries a
 | `PUT`    | `/api/inventory/:id`                             | Auth + Scope               | Updates stock, batch number, expiry date, or thresholds                   | `{ current_stock, batch_number, expiry_date, qty_threshold, expiry_month_threshold }` |
 | `DELETE` | `/api/inventory/:id`                             | Auth + Scope               | **Master-Mirror Deletion**: soft-deletes product, hard-wipes mirror stock | URL param (`:id` = product ID)                                                        |
 | `GET`    | `/api/warehouse/stats`                           | Auth + Scope               | Warehouse counts, total inventory financial value                         | None                                                                                  |
-| `GET`    | `/api/warehouse/list`                            | Auth + Scope               | All warehouses in branch with capacity & stock stats                      | None                                                                                  |
+| `GET`    | `/api/warehouse/list`                            | Auth + Scope               | All warehouses in branch with stock stats                                 | None                                                                                  |
 | `GET`    | `/api/warehouse/:id/inventory`                   | Auth + Scope               | Detailed inventory items in a specific warehouse                          | URL param                                                                             |
 | `GET`    | `/api/warehouse/movements`                       | Auth + Scope               | Recent stock movements from `import_logs`                                 | None                                                                                  |
-| `POST`   | `/api/warehouse`                                 | `MANAGE_WAREHOUSES_ADD`    | Creates warehouse (branch forced from session)                            | `{ name, location, capacity }`                                                        |
-| `PUT`    | `/api/warehouse/:id`                             | `MANAGE_WAREHOUSES_EDIT`   | Updates warehouse details                                                 | `{ name, location, capacity }`                                                        |
+| `POST`   | `/api/warehouse`                                 | `MANAGE_WAREHOUSES_ADD`    | Creates warehouse (branch forced from session)                            | `{ name, location }`                                                                  |
+| `PUT`    | `/api/warehouse/:id`                             | `MANAGE_WAREHOUSES_EDIT`   | Updates warehouse details                                                 | `{ name, location }`                                                                  |
 | `DELETE` | `/api/warehouse/:id`                             | `MANAGE_WAREHOUSES_DELETE` | Deletes a warehouse record                                                | URL param                                                                             |
 
 ### 📑 Wholesale Orders (`/api/orders`)
@@ -968,15 +967,11 @@ psql -U postgres -c "CREATE DATABASE alquods_db;"
 # 2. Execute baseline setup
 psql -U postgres -d alquods_db -f setup_pg.sql
 
-# 3. Run migrations for RBAC, scoping, and returns
-node migrate_rbac.js
-node migrate_branch_scoping.js
-node migrate_stock_transfers.js
-node scripts/migrate_returns_tables.js
-node migrate_warehouse_permissions.js
-node migrate_doctor_pharmacy_permissions.js
-node migrate_collections_permission.js
-node migrate_analytics_permission.js
+# 3. Run all migrations using the unified runner (or individual migration scripts)
+npm run migrate
+
+# (Optional) Verify migration status
+npm run migrate:status
 ```
 
 ### 4. Running the Application

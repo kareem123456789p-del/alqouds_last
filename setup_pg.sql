@@ -53,7 +53,6 @@ CREATE TABLE warehouses (
     id         SERIAL PRIMARY KEY,
     name       VARCHAR(100) NOT NULL,
     location   VARCHAR(255)          DEFAULT NULL,
-    capacity   INT          NOT NULL DEFAULT 10000,
     created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -240,6 +239,11 @@ CREATE TABLE retail_sales (
     shift_id INT NOT NULL REFERENCES retail_shifts(id) ON DELETE CASCADE,
     total_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     profit_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    created_by INT DEFAULT NULL REFERENCES staff(id) ON DELETE SET NULL,
+    payment_method VARCHAR(50) DEFAULT 'cash',
+    discount_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    amount_paid DECIMAL(12,2) DEFAULT NULL,
+    change_due DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

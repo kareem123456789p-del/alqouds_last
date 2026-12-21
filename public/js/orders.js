@@ -165,15 +165,22 @@ async function handleProductSelect(productId) {
     const product = products.find(prod => prod.id == productId);
     console.log('Selected Product Object in Orders:', product);
 
-    // ── Fetch the supplier purchase_price from the DB ──────────────────────
+    const warehouseId = document.getElementById('warehouse-select')?.value || '';
+    const qtyEl = document.getElementById('item-qty');
+    const previewQty = Math.max(parseInt(qtyEl?.value, 10) || 1, 1);
+
+    // ── Fetch branch/warehouse FIFO cost preview from the DB ─────────────────
     currentCostPrice = 0; // reset before fetching
     if (product) {
         try {
-            const costRes = await fetch(`/api/orders/product/${product.id}/cost-price`);
+            const qs = warehouseId
+                ? `?warehouse_id=${encodeURIComponent(warehouseId)}&qty=${previewQty}&include_layers=1`
+                : `?qty=${previewQty}&include_layers=1`;
+            const costRes = await fetch(`/api/orders/product/${product.id}/cost-price${qs}`);
             if (costRes.ok) {
                 const costData = await costRes.json();
                 currentCostPrice = parseFloat(costData.cost_price) || 0;
-                console.log(`Cost price for "${product.name}": ${currentCostPrice}`);
+                console.log(`FIFO Cost preview for "${product.name}": ${currentCostPrice}`);
             } else {
                 console.warn('Could not fetch cost price, falling back to 0.');
             }
@@ -193,8 +200,7 @@ async function handleProductSelect(productId) {
         unitSelect.value = 'BASE';
     }
 
-    // Fetch batches explicitly
-    const warehouseId = document.getElementById('warehouse-select').value;
+    // Fetch batches explicitly in FIFO order
     const batchSelect = document.getElementById('item-batch-select');
     if (batchSelect && product && warehouseId) {
         batchSelect.innerHTML = '<option value="" disabled selected>Loading batches...</option>';
@@ -206,12 +212,13 @@ async function handleProductSelect(productId) {
             const batches = await res.json();
 
             window.currentBatches = batches; // Track globally for add item limits
-            batchSelect.innerHTML = '<option value="AUTO">AUTO (FEFO Rollover)</option>';
+            batchSelect.innerHTML = '<option value="AUTO">AUTO (FIFO Rollover)</option>';
 
             if (batches && batches.length > 0) {
                 batches.forEach(b => {
                     const exp = b.expiry_date ? new Date(b.expiry_date).toLocaleDateString('en-GB') : 'No Expiry';
-                    batchSelect.add(new Option(`Batch: ${b.batch_number || b.id} - Expiry: ${exp} - Stock: ${b.current_stock}`, b.id));
+                    const bCost = Number(b.unit_price || 0).toFixed(2);
+                    batchSelect.add(new Option(`Batch: ${b.batch_number || b.id} - Cost: $${bCost} - Expiry: ${exp} - Stock: ${b.current_stock}`, b.id));
                 });
             } else {
                 console.warn('No specific batch details found. Product might be tracking total bulk.');
@@ -221,7 +228,7 @@ async function handleProductSelect(productId) {
         } catch (err) {
             console.error('Batch fetch err:', err);
             window.currentBatches = [];
-            batchSelect.innerHTML = '<option value="AUTO">AUTO (FEFO Rollover)</option>';
+            batchSelect.innerHTML = '<option value="AUTO">AUTO (FIFO Rollover)</option>';
             batchSelect.disabled = false;
         }
     }
@@ -261,7 +268,7 @@ async function loadOrders(reset = true) {
 }
 
 /* ── Order Form Logic ───────────────────────── */
-function addOrderItem() {
+async function addOrderItem() {
     const productSelect = document.getElementById('product-select');
     const qtyInput = document.getElementById('item-qty');
     const warehouseSelect = document.getElementById('warehouse-select');
@@ -330,14 +337,31 @@ function addOrderItem() {
         }
     }
 
-    // Use the supplier COST price (purchase_price) fetched from the DB.
-    // currentCostPrice is populated by handleProductSelect via /api/orders/product/:id/cost-price.
-    // The margin is SNAPSHOTTED here — changing the input later will NOT change this row.
-    const basePrice = currentCostPrice * factor; // cost price, adjusted for bulk factor
-    const unitPrice = basePrice * (1 + margin);  // selling price = cost * (1 + margin%)
-
-    // Check if already in cart (need to match inventory_id as well now, and warehouseId)
+    // Determine FIFO weighted cost for exact requested quantity (or selected batch cost)
     const existing = cart.find(i => i.product_id == productId && i.unit_value === (unitSelect ? unitSelect.value : 'BASE') && i.inventory_id === finalInventoryId && i.warehouse_id === warehouseId);
+    const targetBaseQty = existing ? (existing.base_qty + baseQty) : baseQty;
+
+    let effectiveCostPerBase = currentCostPrice;
+    if (finalInventoryId) {
+        const selectedBatch = window.currentBatches?.find(b => b.id === finalInventoryId);
+        if (selectedBatch && selectedBatch.unit_price !== undefined && selectedBatch.unit_price !== null) {
+            effectiveCostPerBase = parseFloat(selectedBatch.unit_price) || 0;
+        }
+    } else {
+        try {
+            const costRes = await fetch(`/api/orders/product/${product.id}/cost-price?warehouse_id=${encodeURIComponent(warehouseId)}&qty=${targetBaseQty}&include_layers=1`);
+            if (costRes.ok) {
+                const costData = await costRes.json();
+                effectiveCostPerBase = parseFloat(costData.cost_price) || 0;
+            }
+        } catch (err) {
+            console.warn('Could not refresh FIFO layer cost, using cached preview:', err);
+        }
+    }
+
+    const basePrice = effectiveCostPerBase * factor; // weighted FIFO cost adjusted for bulk factor
+    const unitPrice = basePrice * (1 + margin);      // selling price = FIFO cost * (1 + margin%)
+
     if (existing) {
         existing.qty += qty;
         existing.base_qty += baseQty;
@@ -352,8 +376,11 @@ function addOrderItem() {
             }
         }
 
-        // Row prices are IMMUTABLE once added. Only quantity increases.
-        // Do NOT update profit_margin / base_price / unit_price here.
+        // Refresh weighted FIFO price if rolling across layers in AUTO mode
+        if (!finalInventoryId) {
+            existing.base_price = basePrice;
+            existing.unit_price = basePrice * (1 + (existing.profit_margin ?? margin));
+        }
         existing.subtotal = existing.qty * existing.unit_price;
     } else {
         const batchDisplay = batchSelect && finalInventoryId ? batchSelect.options[batchSelect.selectedIndex].text.split(' - ')[0] : 'AUTO Batch';
@@ -866,6 +893,7 @@ async function generatePDFInvoice(order, items) {
         }
         const { jsPDF } = window.jspdf;
         const doc = new jsPDF();
+        if (window.cleanJsPDFEvents) window.cleanJsPDFEvents(doc);
 
         // Add Amiri font from pre-loaded Base64 (amiri_font.js)
         if (window.AmiriBase64) {
@@ -911,11 +939,11 @@ async function generatePDFInvoice(order, items) {
         doc.setFont('Amiri', 'normal');
         doc.setFontSize(22);
         doc.setTextColor(41, 128, 185); // #2980b9
-        doc.text(window.fixArabic(order.branch_display_name || "مركز القدس 2 للمستلزمات والأجهزة الطبية"), pageWidth / 2, 14, { align: 'center', lang: 'ar' });
+        doc.text(window.fixArabic(order.branch_display_name || "مركز القدس 2 للمستلزمات والأجهزة الطبية"), pageWidth / 2, 14, { align: 'center' });
 
         doc.setFontSize(12);
         doc.setTextColor(100, 116, 139); // slate-500
-        doc.text(window.fixArabic("فاتورة مبيعات"), pageWidth / 2, 22, { align: 'center', lang: 'ar' });
+        doc.text(window.fixArabic("فاتورة مبيعات"), pageWidth / 2, 22, { align: 'center' });
 
         // Meta details
         doc.setFontSize(10);
@@ -937,7 +965,7 @@ async function generatePDFInvoice(order, items) {
 
         doc.setFont(undefined, "normal");
         doc.setTextColor(71, 85, 105);
-        doc.text(window.fixArabic(clientDisplayName), 14, 62, { lang: 'ar' });
+        doc.text(window.fixArabic(clientDisplayName), 14, 62);
 
         // Table
         const tableData = items.map(item => {
@@ -973,8 +1001,8 @@ async function generatePDFInvoice(order, items) {
         doc.setFont('Amiri', 'normal');
         doc.setFontSize(10);
         doc.setTextColor(15, 23, 42); // slate-900
-        doc.text(window.fixArabic("للتواصل بنا : " + (order.branch_display_phones || "01155675246- 01221884709- 01220212028 - 01227831253")), pageWidth / 2, 275, { align: "center", lang: 'ar' });
-        doc.text(window.fixArabic("العنوان : " + (order.branch_display_address || "اسوان - السيل - شارع المشرحه بجوار مستشفي اسوان الجامعي - مركز القدس 2")), pageWidth / 2, 282, { align: "center", lang: 'ar' });
+        doc.text(window.fixArabic("للتواصل بنا : " + (order.branch_display_phones || "01155675246- 01221884709- 01220212028 - 01227831253")), pageWidth / 2, 275, { align: "center" });
+        doc.text(window.fixArabic("العنوان : " + (order.branch_display_address || "اسوان - السيل - شارع المشرحه بجوار مستشفي اسوان الجامعي - مركز القدس 2")), pageWidth / 2, 282, { align: "center" });
 
         doc.save(`Invoice_${order.order_number}.pdf`);
     } catch (err) {
@@ -1261,6 +1289,7 @@ async function generateReturnPDF(order, items) {
         if (!window.jspdf || !window.jspdf.jsPDF) return alert("PDF library not loaded. Please refresh.");
         const { jsPDF } = window.jspdf;
         const doc = new jsPDF();
+        if (window.cleanJsPDFEvents) window.cleanJsPDFEvents(doc);
 
         if (window.AmiriBase64) {
             try {
@@ -1276,7 +1305,7 @@ async function generateReturnPDF(order, items) {
         const titleY = 20;
 
         doc.setFont('Amiri', 'bold');
-        doc.text(window.fixArabic("إشعار دائن / مرتجع مبيعات"), 105, titleY, { align: "center", lang: 'ar' });
+        doc.text(window.fixArabic("إشعار دائن / مرتجع مبيعات"), 105, titleY, { align: "center" });
 
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(14);
@@ -1328,7 +1357,7 @@ async function generateReturnPDF(order, items) {
         doc.text("Thank you for your business. | Al-Quds Center", 105, 280, { align: "center" });
 
         doc.setFont('Amiri', 'normal');
-        doc.text(window.fixArabic("العنوان : " + (order.branch_display_address || "اسوان - السيل - شارع المشرحه بجوار مستشفي اسوان الجامعي - مركز القدس 2")), 105, 285, { align: "center", lang: 'ar' });
+        doc.text(window.fixArabic("العنوان : " + (order.branch_display_address || "اسوان - السيل - شارع المشرحه بجوار مستشفي اسوان الجامعي - مركز القدس 2")), 105, 285, { align: "center" });
 
         doc.save(`${order.order_number}_Return.pdf`);
 

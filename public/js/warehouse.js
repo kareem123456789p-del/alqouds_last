@@ -141,9 +141,6 @@ function renderWarehouseCards() {
 
     grid.innerHTML = warehouses.map(wh => {
         const stock = parseInt(wh.total_stock || 0);
-        const capacity = parseInt(wh.capacity || 10000);
-        const pct = Math.min(100, Math.round((stock / capacity) * 100));
-        const fillCls = pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : '';
 
         return `
         <div class="wh-card" id="wh-card-${wh.id}" data-id="${wh.id}"
@@ -173,18 +170,6 @@ function renderWarehouseCards() {
                     <div class="wh-card-stat-val">${wh.product_count || 0}</div>
                     <div class="wh-card-stat-lbl">Products</div>
                 </div>
-                <div class="wh-card-stat-item">
-                    <div class="wh-card-stat-val">${pct}%</div>
-                    <div class="wh-card-stat-lbl">Capacity</div>
-                </div>
-            </div>
-
-            <div class="capacity-bar">
-                <div class="capacity-fill ${fillCls}" style="width:${pct}%"></div>
-            </div>
-            <div class="capacity-label">
-                <span>${stock.toLocaleString()} used</span>
-                <span>${capacity.toLocaleString()} max</span>
             </div>
         </div>`;
     }).join('');
@@ -551,12 +536,14 @@ function renderMovementsFallback(listEl) {
 // ── Add Warehouse Modal ────────────────────────────────
 function openAddModal() {
     document.getElementById('add-warehouse-form').reset();
+    resetModalToAddMode();
     document.getElementById('modal-overlay').classList.add('show');
     document.getElementById('wh-name').focus();
 }
 
 function closeAddModal() {
     document.getElementById('modal-overlay').classList.remove('show');
+    resetModalToAddMode();
 }
 
 function closeModalOnBack(e) {
@@ -568,7 +555,6 @@ async function submitNewWarehouse(e) {
     const btn = document.getElementById('btn-save-wh');
     const name = document.getElementById('wh-name').value.trim();
     const loc = document.getElementById('wh-location').value.trim();
-    const cap = parseInt(document.getElementById('wh-capacity').value) || 10000;
 
     if (!name || !loc) return;
 
@@ -579,7 +565,7 @@ async function submitNewWarehouse(e) {
         const res = await fetch('/api/warehouse', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, location: loc, capacity: cap })
+            body: JSON.stringify({ name, location: loc })
         });
 
         if (res.ok) {
@@ -613,8 +599,7 @@ function openEditModal(e, id) {
     if (!wh) return;
 
     document.getElementById('wh-name').value = wh.name;
-    document.getElementById('wh-location').value = wh.location;
-    document.getElementById('wh-capacity').value = wh.capacity;
+    document.getElementById('wh-location').value = wh.location || '';
 
     const title = document.querySelector('.modal-title');
     title.innerHTML = `<i class="fa-solid fa-pen"></i> Edit Warehouse`;
@@ -634,7 +619,6 @@ async function submitEditWarehouse(e, id) {
     const btn = document.getElementById('btn-save-wh');
     const name = document.getElementById('wh-name').value.trim();
     const loc = document.getElementById('wh-location').value.trim();
-    const cap = parseInt(document.getElementById('wh-capacity').value) || 10000;
 
     if (!name || !loc) return;
     btn.disabled = true;
@@ -644,13 +628,13 @@ async function submitEditWarehouse(e, id) {
         const res = await fetch(`/api/warehouse/${id}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, location: loc, capacity: cap })
+            body: JSON.stringify({ name, location: loc })
         });
         if (!res.ok) throw new Error('Server error');
 
         // Update local state
         const wh = warehouses.find(w => w.id === id);
-        if (wh) { wh.name = name; wh.location = loc; wh.capacity = cap; }
+        if (wh) { wh.name = name; wh.location = loc; }
 
         renderWarehouseCards();
         renderTabs();
@@ -770,6 +754,8 @@ function generateInventoryReportPDF() {
         }
         const { jsPDF } = window.jspdf;
         const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+        if (window.cleanJsPDFEvents) window.cleanJsPDFEvents(doc);
+        const fix = (t) => (window.fixArabic ? window.fixArabic(t) : t);
 
         // Dual font support (Amiri / Cairo TrueType fonts)
         let fontName = 'helvetica';
@@ -841,11 +827,11 @@ function generateInventoryReportPDF() {
         doc.setFont(fontName, 'bold');
         doc.setFontSize(22);
         doc.setTextColor(30, 41, 59); // slate-800
-        doc.text("تقرير جرد المخزون", 105, 18, { align: "center" });
+        doc.text(fix("تقرير جرد المخزون"), 105, 18, { align: "center" });
 
         doc.setFontSize(13);
         doc.setTextColor(37, 99, 235); // blue-600
-        doc.text(branchName, 105, 26, { align: "center" });
+        doc.text(fix(branchName), 105, 26, { align: "center" });
 
         // Decorative Line
         doc.setDrawColor(203, 213, 225); // slate-300
@@ -858,22 +844,22 @@ function generateInventoryReportPDF() {
         doc.setTextColor(71, 85, 105); // slate-600
 
         // Right-side info
-        doc.text("المخزن: " + whNameAr, 196, 37, { align: "right" });
-        doc.text("تاريخ الجرد: " + dateStr + "  " + timeStr, 196, 43, { align: "right" });
+        doc.text(fix("المخزن: " + whNameAr), 196, 37, { align: "right" });
+        doc.text(fix("تاريخ الجرد: " + dateStr + "  " + timeStr), 196, 43, { align: "right" });
 
         // Left-side info
-        doc.text("إجمالي الأصناف: " + (allItems ? allItems.length : 0) + " صنف", 14, 37, { align: "left" });
-        doc.text("إجمالي القيمة: " + totalValuation.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " ج.م", 14, 43, { align: "left" });
+        doc.text(fix("إجمالي الأصناف: " + (allItems ? allItems.length : 0) + " صنف"), 14, 37, { align: "left" });
+        doc.text(fix("إجمالي القيمة: " + totalValuation.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " ج.م"), 14, 43, { align: "left" });
 
         // Table Data & Headers
         const tableColumn = [
-            "الإجمالي (ج.م)",
-            "سعر الوحدة (ج.م)",
-            "الكمية",
-            "تاريخ الصلاحية",
-            "رقم التشغيلة",
-            "اسم الصنف",
-            "م"
+            fix("الإجمالي (ج.م)"),
+            fix("سعر الوحدة (ج.م)"),
+            fix("الكمية"),
+            fix("تاريخ الصلاحية"),
+            fix("رقم التشغيلة"),
+            fix("اسم الصنف"),
+            fix("م")
         ];
 
         const tableRows = (allItems || []).map((item, index) => {
@@ -889,7 +875,7 @@ function generateInventoryReportPDF() {
                 qty.toLocaleString('en-US'),
                 expiry,
                 batchNo,
-                item.name || 'صنف غير محدد',
+                fix(item.name || 'صنف غير محدد'),
                 (index + 1).toString()
             ];
         });
@@ -904,7 +890,7 @@ function generateInventoryReportPDF() {
                 totalQuantity.toLocaleString('en-US'),
                 "",
                 "",
-                "المجموع الكلي لـ " + (allItems ? allItems.length : 0) + " صنف",
+                fix("المجموع الكلي لـ " + (allItems ? allItems.length : 0) + " صنف"),
                 "-"
             ]],
             startY: 48,
@@ -958,9 +944,9 @@ function generateInventoryReportPDF() {
             doc.setLineWidth(0.4);
             doc.line(14, 283, 196, 283);
 
-            doc.text("العنوان: " + branchMeta.address + "  |  هاتف: " + branchMeta.phones, 105, 288, { align: 'center' });
-            doc.text("صفحة " + p + " من " + pageCount, 196, 292, { align: 'right' });
-            doc.text("نظام مركز القدس الطبي", 14, 292, { align: 'left' });
+            doc.text(fix("العنوان: " + branchMeta.address + "  |  هاتف: " + branchMeta.phones), 105, 288, { align: 'center' });
+            doc.text(fix("صفحة " + p + " من " + pageCount), 196, 292, { align: 'right' });
+            doc.text(fix("نظام مركز القدس الطبي"), 14, 292, { align: 'left' });
         }
 
         doc.save(`تقرير_جرد_${whFileName}_${dateStr}.pdf`);

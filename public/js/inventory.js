@@ -90,10 +90,16 @@ function renderTable(data) {
                 price: parseFloat(item.price) || 0,
                 purchase_price: parseFloat(item.purchase_price) || 0,
                 total_qty: 0,
+                total_cost_value: 0,
                 batches: []
             };
         }
-        acc[key].total_qty += parseInt(item.qty) || 0;
+        const batchQty = parseInt(item.qty) || 0;
+        const unitCost = (item.batch_unit_price !== null && item.batch_unit_price !== undefined)
+            ? (parseFloat(item.batch_unit_price) || 0)
+            : acc[key].purchase_price;
+        acc[key].total_qty += batchQty;
+        if (batchQty > 0) acc[key].total_cost_value += batchQty * unitCost;
         acc[key].batches.push(item);
         return acc;
     }, {});
@@ -184,7 +190,7 @@ function renderTable(data) {
                 <td style="padding:12px 15px;color:#475569;">—</td>
                 <td style="padding:12px 15px;font-weight:800;color:#0f172a;font-size:1.05rem;">${formattedTotalQty}</td>
                 <td style="padding:12px 15px;color:#475569;">—</td>
-                <td style="padding:12px 15px;color:#475569;font-weight:600;">$${group.purchase_price.toFixed(2)}</td>
+                <td style="padding:12px 15px;color:#475569;font-weight:600;">$${(group.total_qty > 0 ? (group.total_cost_value / group.total_qty) : group.purchase_price).toFixed(2)}</td>
                 <td style="padding:12px 15px;">${groupStatusInfo.html}</td>
                 <td style="padding:12px 15px;">
                     <span style="font-size:0.75rem; color:#94a3b8; background:#f1f5f9; padding:4px 8px; border-radius:6px; font-weight:600; display:inline-block; border: 1px solid #e2e8f0;">${group.batches.length} دفعات</span>

@@ -43,6 +43,7 @@ const PERMISSIONS = [
   ['expenses_manage', 'Financials'],
   ['can_manage_analytics', 'Analytics'],
   ['reports_view', 'Analytics'],
+  ['can_manage_staff', 'Staff'],
   ['system_settings', 'Administration'],
 ];
 
@@ -99,9 +100,9 @@ const PRODUCTS = [
 ];
 
 const WAREHOUSES = [
-  { id: 1, branch: 1, name: 'المخزن الرئيسي - فرع 1', location: 'الدور الأرضي', capacity: 10000 },
-  { id: 2, branch: 1, name: 'مخزن الأدوية الباردة - فرع 1', location: 'غرفة التبريد', capacity: 2000 },
-  { id: 3, branch: 2, name: 'المخزن الرئيسي - فرع 2', location: 'الطابق الأول', capacity: 8000 },
+  { id: 1, branch: 1, name: 'المخزن الرئيسي - فرع 1', location: 'الدور الأرضي' },
+  { id: 2, branch: 1, name: 'مخزن الأدوية الباردة - فرع 1', location: 'غرفة التبريد' },
+  { id: 3, branch: 2, name: 'المخزن الرئيسي - فرع 2', location: 'الطابق الأول' },
 ];
 
 function isoDate(daysFromToday) {
@@ -208,8 +209,8 @@ async function seed(client) {
 
   for (const w of WAREHOUSES) {
     await client.query(
-      'INSERT INTO warehouses (id, name, location, capacity, branch_id) VALUES ($1,$2,$3,$4,$5)',
-      [w.id, w.name, w.location, w.capacity, w.branch]
+      'INSERT INTO warehouses (id, name, location, branch_id) VALUES ($1,$2,$3,$4)',
+      [w.id, w.name, w.location, w.branch]
     );
   }
 

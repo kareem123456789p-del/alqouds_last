@@ -83,6 +83,12 @@ describe('POST /api/retail/sales', () => {
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
     const saleId = res.body.sale_id;
+    expect(res.body.receipt_no).toBe(`#POS-${saleId}`);
+    expect(res.body.branch_id).toBe(1);
+    expect(res.body.branch_display_name).toContain('مركز القدس 1');
+    expect(res.body.branch_display_address).toContain('النفق');
+    expect(res.body.items[0].product_name).toContain('Paracetamol');
+    expect(Number(res.body.items[0].line_total)).toBe(15);
 
     const prod = await productRow(1);
     expect(Number(prod.quantity)).toBe(62);
@@ -183,9 +189,12 @@ describe('GET /api/retail/sales/:id', () => {
     const res = await pos.get(`/api/retail/sales/${saleRes.body.sale_id}`);
     expect(res.status).toBe(200);
     expect(Number(res.body.sale.total_amount)).toBe(15);
+    expect(res.body.receipt.receipt_no).toBe(`#POS-${saleRes.body.sale_id}`);
+    expect(res.body.receipt.branch_display_name).toContain('مركز القدس 1');
     expect(res.body.items).toHaveLength(1);
     expect(Number(res.body.items[0].qty)).toBe(3);
     expect(Number(res.body.items[0].cost_price)).toBe(2);
+    expect(Number(res.body.items[0].line_total)).toBe(15);
   });
 
   test('GET /api/retail/sales/:id must 404 a sale from another branch @known-bug D-BUG-3', async () => {

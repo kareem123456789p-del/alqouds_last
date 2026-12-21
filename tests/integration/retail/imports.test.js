@@ -107,8 +107,9 @@ describe('POST /api/imports', () => {
 
     const prod = await productRow(1);
     expect(Number(prod.quantity)).toBe(70);
-    expect(Number(prod.purchase_price)).toBe(2.5);
-    expect(Number(prod.price)).toBe(2.5);
+    // Cost preservation: new shipment must NOT overwrite existing product purchase_price or selling price
+    expect(Number(prod.purchase_price)).toBe(2);
+    expect(Number(prod.price)).toBe(5);
 
     const batch = await one(
       'SELECT * FROM warehouse_inventory WHERE product_id = 1 AND warehouse_id = 1 AND batch_number = $1',
@@ -116,6 +117,13 @@ describe('POST /api/imports', () => {
     );
     expect(Number(batch.current_stock)).toBe(5);
     expect(Number(batch.unit_price)).toBe(2.5);
+    expect(Number(log.warehouse_inventory_id)).toBe(batch.id);
+
+    const earlierBatch = await one(
+      'SELECT * FROM warehouse_inventory WHERE product_id = 1 AND warehouse_id = 1 AND batch_number = $1',
+      ['B-P1-EXPIRED']
+    );
+    expect(Number(earlierBatch.unit_price)).toBe(2);
 
     const tx = await one(
       "SELECT * FROM supplier_transactions WHERE supplier_id = 1 AND transaction_type = 'IMPORT_CHARGE' ORDER BY id DESC LIMIT 1"
@@ -123,28 +131,34 @@ describe('POST /api/imports', () => {
     expect(Number(tx.total_amount)).toBe(12.5);
   });
 
-  test('re-import of the same batch merges instead of duplicating', async () => {
+  test('re-import of the same batch and cost merges instead of duplicating, while different cost creates a separate layer', async () => {
     const emp = await loginAs('emp1');
-    const mk = (quantity) => emp.post('/api/imports').field('items', JSON.stringify([
-      { product_id: 1, warehouse_id: 1, supplier_id: 1, quantity, unit_price: 2.5, batch_number: 'B-P1-NEW', expiry_date: isoDate(30) },
+    const mk = (quantity, unit_price = 2.5) => emp.post('/api/imports').field('items', JSON.stringify([
+      { product_id: 1, warehouse_id: 1, supplier_id: 1, quantity, unit_price, batch_number: 'B-P1-NEW', expiry_date: isoDate(30) },
     ]));
 
-    const r1 = await mk(5);
+    const r1 = await mk(5, 2.5);
     expect(r1.status).toBe(201);
-    const r2 = await mk(3);
+    const r2 = await mk(3, 2.5);
     expect(r2.status).toBe(201);
+    const r3 = await mk(4, 3.75);
+    expect(r3.status).toBe(201);
 
-    const batch = await one(
-      'SELECT * FROM warehouse_inventory WHERE product_id = 1 AND warehouse_id = 1 AND batch_number = $1',
+    const layers = await q(
+      'SELECT * FROM warehouse_inventory WHERE product_id = 1 AND warehouse_id = 1 AND batch_number = $1 ORDER BY id ASC',
       ['B-P1-NEW']
     );
-    expect(Number(batch.current_stock)).toBe(8);
+    expect(layers).toHaveLength(2);
+    expect(Number(layers[0].current_stock)).toBe(8);
+    expect(Number(layers[0].unit_price)).toBe(2.5);
+    expect(Number(layers[1].current_stock)).toBe(4);
+    expect(Number(layers[1].unit_price)).toBe(3.75);
 
     const logs = await q('SELECT * FROM import_logs WHERE product_id = 1');
-    expect(logs).toHaveLength(2);
+    expect(logs).toHaveLength(3);
 
     const prod = await productRow(1);
-    expect(Number(prod.quantity)).toBe(73);
+    expect(Number(prod.quantity)).toBe(77);
   });
 });
 

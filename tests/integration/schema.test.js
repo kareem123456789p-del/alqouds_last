@@ -33,7 +33,16 @@ describe('BUG-001: branch_id columns required by controllers', () => {
     expect(cols).toEqual(expect.arrayContaining(['registration_number', 'password_hash', 'branch_id']));
   });
 
-  test('warehouses has branch_id (warehouse queries filter on it)', async () => {
-    expect(await columns('warehouses')).toContain('branch_id');
+  test('warehouses has branch_id and no capacity column', async () => {
+    const cols = await columns('warehouses');
+    expect(cols).toContain('branch_id');
+    expect(cols).not.toContain('capacity');
+  });
+
+  test('retail_sales has thermal receipt metadata columns', async () => {
+    const cols = await columns('retail_sales');
+    expect(cols).toEqual(
+      expect.arrayContaining(['created_by', 'payment_method', 'discount_amount', 'amount_paid', 'change_due'])
+    );
   });
 });

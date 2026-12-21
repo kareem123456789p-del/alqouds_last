@@ -49,10 +49,10 @@ exports.getProductBatches = async (req, res) => {
     try {
         const { warehouseId, productId } = req.params;
         const [rows] = await pool.execute(`
-            SELECT id, batch_number, expiry_date, current_stock
+            SELECT id, batch_number, expiry_date, current_stock, COALESCE(unit_price, 0.00) AS unit_price, created_at
             FROM warehouse_inventory
             WHERE warehouse_id = ? AND product_id = ? AND current_stock > 0 AND branch_id = ?
-            ORDER BY expiry_date ASC
+            ORDER BY created_at ASC NULLS LAST, id ASC
         `, [warehouseId, productId, req.branchId]);
         res.json(rows || []);
     } catch (err) {

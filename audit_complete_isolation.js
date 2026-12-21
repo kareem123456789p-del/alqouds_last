@@ -47,9 +47,9 @@ async function runAudit() {
         const suppId2 = supp2.insertId;
 
         // Seed Warehouse
-        const [w1] = await connection.execute("INSERT INTO warehouses (name, location, capacity, branch_id) VALUES ('TEST_ISOLATION_WH_B1', 'Loc1', 100, 1)");
+        const [w1] = await connection.execute("INSERT INTO warehouses (name, location, branch_id) VALUES ('TEST_ISOLATION_WH_B1', 'Loc1', 1)");
         const whId1 = w1.insertId;
-        const [w2] = await connection.execute("INSERT INTO warehouses (name, location, capacity, branch_id) VALUES ('TEST_ISOLATION_WH_B2', 'Loc2', 100, 2)");
+        const [w2] = await connection.execute("INSERT INTO warehouses (name, location, branch_id) VALUES ('TEST_ISOLATION_WH_B2', 'Loc2', 2)");
         const whId2 = w2.insertId;
 
         // Seed Products

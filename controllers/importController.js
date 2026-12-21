@@ -151,18 +151,19 @@ const createImport = async (req, res, next) => {
                 const price = parseFloat(unit_price);
                 const totalAmount = qty * price;
 
-                // 1. Update overall product quantity and 'Last-In' Purchase Price (Cost), plus Master Selling Price
+                // 1. Update overall product quantity ONLY; initialize reference purchase_price only if currently <= 0.
+                // NEVER overwrite existing products.purchase_price or products.price from a new shipment.
                 await connection.execute(
-                    'UPDATE products SET quantity = quantity + ?, purchase_price = ?, price = ? WHERE id = ?',
-                    [qty, price, price, product_id]
+                    'UPDATE products SET quantity = quantity + ?, purchase_price = CASE WHEN COALESCE(purchase_price, 0) <= 0 THEN ? ELSE purchase_price END WHERE id = ?',
+                    [qty, price, product_id]
                 );
 
-                // 2. Update warehouse inventory (Batch tracking)
+                // 2. Update warehouse inventory (Per-batch cost layer tracking)
                 const expiryQueryValue = expiry_date ? expiry_date : null;
                 const batchQueryValue = batch_number ? batch_number : null;
 
-                let query = 'SELECT id FROM warehouse_inventory WHERE warehouse_id = ? AND product_id = ?';
-                const queryParams = [warehouse_id, product_id];
+                let query = 'SELECT id FROM warehouse_inventory WHERE warehouse_id = ? AND product_id = ? AND branch_id = ? AND COALESCE(unit_price, 0.00) = ?::numeric';
+                const queryParams = [warehouse_id, product_id, req.branchId, price];
 
                 if (expiryQueryValue) {
                     query += ' AND expiry_date = ?';
@@ -178,28 +179,32 @@ const createImport = async (req, res, next) => {
                     query += ' AND batch_number IS NULL';
                 }
 
+                query += ' FOR UPDATE';
                 const [inventoryCheck] = await connection.execute(query, queryParams);
 
+                let targetWarehouseInventoryId;
                 if (inventoryCheck.length > 0) {
+                    targetWarehouseInventoryId = inventoryCheck[0].id;
                     await connection.execute(
-                        'UPDATE warehouse_inventory SET current_stock = current_stock + ?, qty_threshold = ?, expiry_month_threshold = ?, unit_price = ? WHERE id = ? AND branch_id = ?',
-                        [qty, qty_threshold || 20, expiry_month_threshold || 3, price, inventoryCheck[0].id, req.branchId]
+                        'UPDATE warehouse_inventory SET current_stock = current_stock + ?, initial_stock = initial_stock + ?, qty_threshold = ?, expiry_month_threshold = ? WHERE id = ? AND branch_id = ?',
+                        [qty, qty, qty_threshold || 20, expiry_month_threshold || 3, targetWarehouseInventoryId, req.branchId]
                     );
                 } else {
-                    await connection.execute(
+                    const [insertInvRes] = await connection.execute(
                         `INSERT INTO warehouse_inventory
-                        (warehouse_id, product_id, current_stock, batch_number, expiry_date, qty_threshold, expiry_month_threshold, unit_price, branch_id)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                        [warehouse_id, product_id, qty, batchQueryValue, expiryQueryValue, qty_threshold || 20, expiry_month_threshold || 3, price, req.branchId]
+                        (warehouse_id, product_id, current_stock, initial_stock, batch_number, expiry_date, qty_threshold, expiry_month_threshold, unit_price, branch_id)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [warehouse_id, product_id, qty, qty, batchQueryValue, expiryQueryValue, qty_threshold || 20, expiry_month_threshold || 3, price, req.branchId]
                     );
+                    targetWarehouseInventoryId = insertInvRes.insertId || (insertInvRes[0] && insertInvRes[0].id);
                 }
 
-                // 3. Log the import — includes shipment_id and invoice_image for archive
+                // 3. Log the import — includes warehouse_inventory_id, shipment_id and invoice_image for archive
                 const [importLogResult] = await connection.execute(
                     `INSERT INTO import_logs
-                        (product_id, supplier_id, quantity, unit_price, warehouse_id, shipment_id, invoice_image, branch_id)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                    [product_id, supplier_id, qty, price, warehouse_id, shipmentId, invoiceImagePath, req.branchId]
+                        (product_id, supplier_id, quantity, unit_price, warehouse_id, warehouse_inventory_id, shipment_id, invoice_image, branch_id)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [product_id, supplier_id, qty, price, warehouse_id, targetWarehouseInventoryId, shipmentId, invoiceImagePath, req.branchId]
                 );
 
                 const importLogId = importLogResult.insertId;
@@ -262,20 +267,39 @@ const processImportReturn = async (req, res, next) => {
 
             const itemReturnValue = qty * parseFloat(importLog.unit_price);
 
-            // 2. Decrease warehouse inventory (FEFO Logic across batches)
+            // 2. Decrease warehouse inventory (Prefer exact batch/cost layer created by this import log, then matching cost FIFO)
             if (importLog.warehouse_id) {
-                const [batches] = await connection.execute(
-                    'SELECT id, current_stock FROM warehouse_inventory WHERE warehouse_id = ? AND product_id = ? AND branch_id = ? AND current_stock > 0 ORDER BY expiry_date ASC',
-                    [importLog.warehouse_id, importLog.product_id, req.branchId]
-                );
+                const candidateBatches = [];
+                if (importLog.warehouse_inventory_id) {
+                    const [linkedBatches] = await connection.execute(
+                        'SELECT id, current_stock FROM warehouse_inventory WHERE id = ? AND warehouse_id = ? AND product_id = ? AND branch_id = ? AND current_stock > 0 FOR UPDATE',
+                        [importLog.warehouse_inventory_id, importLog.warehouse_id, importLog.product_id, req.branchId]
+                    );
+                    candidateBatches.push(...linkedBatches);
+                }
 
-                const totalStock = batches.reduce((sum, b) => sum + b.current_stock, 0);
+                const unitCost = parseFloat(importLog.unit_price) || 0;
+                const excludeClause = importLog.warehouse_inventory_id ? 'AND id <> ?' : '';
+
+                const [otherBatches] = await connection.execute(
+                    `SELECT id, current_stock FROM warehouse_inventory
+                     WHERE warehouse_id = ? AND product_id = ? AND branch_id = ? AND current_stock > 0
+                       ${excludeClause}
+                     ORDER BY CASE WHEN COALESCE(unit_price, 0.00) = COALESCE(?::numeric, 0.00) THEN 0 ELSE 1 END ASC, created_at ASC NULLS LAST, id ASC
+                     FOR UPDATE`,
+                    importLog.warehouse_inventory_id
+                        ? [importLog.warehouse_id, importLog.product_id, req.branchId, importLog.warehouse_inventory_id, unitCost]
+                        : [importLog.warehouse_id, importLog.product_id, req.branchId, unitCost]
+                );
+                candidateBatches.push(...otherBatches);
+
+                const totalStock = candidateBatches.reduce((sum, b) => sum + b.current_stock, 0);
                 if (totalStock < qty) {
                     throw new Error('Insufficient current stock in warehouse to process this return.');
                 }
 
                 let remainingToDeduct = qty;
-                for (const batch of batches) {
+                for (const batch of candidateBatches) {
                     if (remainingToDeduct <= 0) break;
                     const deductAmount = Math.min(batch.current_stock, remainingToDeduct);
                     await connection.execute(

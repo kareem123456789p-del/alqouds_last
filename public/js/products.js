@@ -157,7 +157,10 @@ async function submitProductForm(event) {
     // We are only doing 'Add New' read-only conceptually, but the form could theoretically still edit if id exists
     const id = formData.get('id');
 
-    const productData = { name: formData.get('name'), price: formData.get('price'), base_uom: formData.get('base_uom'), has_bulk: formData.get('has_bulk_uom') === 'on'
+    const productData = {
+        name: formData.get('name'),
+        base_uom: formData.get('base_uom'),
+        has_bulk: formData.get('has_bulk_uom') === 'on'
     };
     
     if (productData.has_bulk) {

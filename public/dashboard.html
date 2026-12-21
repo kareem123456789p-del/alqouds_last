@@ -594,7 +594,7 @@
                 const catId = 'perm-cat-' + cat.replace(/[^a-zA-Z0-9]/g, '_');
                 let html = `<div class="permission-category">
                                 <div class="permission-category-header" onclick="togglePermCategory('${catId}')">
-                                    <h4>${cat === 'Collections' ? 'Collections (التحصيلات)' : cat === 'Analytics' ? 'Analytics (التقارير والتحليلات)' : cat}</h4>
+                                    <h4>${cat === 'Collections' ? 'Collections (التحصيلات)' : cat === 'Analytics' ? 'Analytics (التقارير والتحليلات)' : cat === 'Staff' ? 'Staff (الموظفين)' : cat}</h4>
                                     <i class="fa-solid fa-chevron-down toggle-arrow open" id="arrow-${catId}"></i>
                                 </div>
                                 <div class="permission-category-body" id="${catId}">
@@ -716,6 +716,20 @@
                 if(res.ok && data.success) {
                     closeStaffModal();
                     fetchStaffList();
+                } else if (data.requires_override && confirm('تحذير أمني: ' + data.error + '\n\nهل أنت متأكد من المتابعة؟')) {
+                    payload.confirm_self_lockout = true;
+                    const retryRes = await fetch(url, {
+                        method,
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const retryData = await retryRes.json();
+                    if (retryRes.ok && retryData.success) {
+                        closeStaffModal();
+                        fetchStaffList();
+                    } else {
+                        alert('Error: ' + retryData.error);
+                    }
                 } else {
                     alert('Error: ' + data.error);
                 }

@@ -1,4 +1,10 @@
 const pool = require('../db');
+const {
+    roundCurrency,
+    estimateFifoCost,
+    consumeFifoStock,
+    restoreFifoAllocations
+} = require('../utils/fifoInventory');
 
 // ── Branch Configuration Dictionary (fallback when DB branch data is incomplete) ──
 const BRANCH_CONFIG = {
@@ -80,21 +86,52 @@ async function updateClientDebt(connection, client, isDoctor, amount, type, orde
 }
 
 // ── GET /api/orders/product/:id/cost-price ─────────────────────────────────────
-// Returns the supplier (purchase) price for a product.
+// Returns branch-scoped FIFO cost preview for the requested quantity/warehouse.
 const getCostPrice = async (req, res, next) => {
     try {
         const { id } = req.params;
+        const warehouseId = req.query.warehouse_id ? parseInt(req.query.warehouse_id, 10) : null;
+        const qty = req.query.qty ? Math.max(parseInt(req.query.qty, 10) || 1, 1) : 1;
+
+        if (warehouseId) {
+            const [[wh]] = await pool.execute(
+                'SELECT id FROM warehouses WHERE id = ? AND branch_id = ?',
+                [warehouseId, req.branchId]
+            );
+            if (!wh) {
+                return res.status(400).json({ error: 'Selected warehouse does not belong to the active branch.' });
+            }
+        }
+
         const [[product]] = await pool.execute(
             'SELECT id, name, purchase_price, price FROM products WHERE id = ? AND is_deleted = 0',
             [id]
         );
         if (!product) return res.status(404).json({ error: 'Product not found' });
-        res.json({
+
+        const fifoPreview = await estimateFifoCost(pool, {
+            branchId: req.branchId,
+            warehouseId,
+            productId: product.id,
+            qty,
+            fallbackUnitCost: parseFloat(product.purchase_price) || 0
+        });
+
+        const payload = {
             product_id: product.id,
             name: product.name,
-            cost_price: parseFloat(product.purchase_price) || 0,
+            cost_price: fifoPreview.weightedUnitCost,
             selling_price: parseFloat(product.price) || 0
-        });
+        };
+
+        if (req.query.warehouse_id || req.query.qty || req.query.include_layers) {
+            payload.estimated_cost_total = fifoPreview.estimatedCostTotal;
+            payload.available_stock = fifoPreview.totalAvailable;
+            payload.layers = fifoPreview.layers;
+            payload.reference_purchase_price = parseFloat(product.purchase_price) || 0;
+        }
+
+        res.json(payload);
     } catch (err) { next(err); }
 };
 
@@ -293,6 +330,16 @@ const createOrder = async (req, res, next) => {
     try {
         await connection.beginTransaction();
 
+        // Validate header warehouse strictly belongs to caller branch
+        const [[headerWh]] = await connection.execute(
+            'SELECT id FROM warehouses WHERE id = ? AND branch_id = ?',
+            [warehouse_id, req.branchId]
+        );
+        if (!headerWh) {
+            await connection.rollback();
+            return res.status(400).json({ error: 'Selected warehouse does not belong to the active branch.' });
+        }
+
         // Resolve client
         const { client, isDoctor, dbClientId, dbPharmacyId } = await resolveClient(connection, rawClientId);
         if (!client) {
@@ -300,13 +347,99 @@ const createOrder = async (req, res, next) => {
             return res.status(404).json({ error: 'Client not found in database.' });
         }
 
-        const orderNumber = await nextOrderCode();
-
-        // Calculate total from the immutable per-item prices sent by the frontend
+        // Validate items and compute total + projected FIFO cost per line
         let totalAmount = 0;
+        const preparedItems = [];
         for (const item of items) {
-            totalAmount += parseFloat(item.unit_price) * parseInt(item.qty);
+            const qty = parseInt(item.qty, 10);
+            const unitPrice = parseFloat(item.unit_price);
+            const itemWhId = parseInt(item.warehouse_id || warehouse_id, 10);
+
+            if (!qty || qty <= 0 || isNaN(unitPrice) || unitPrice < 0) {
+                await connection.rollback();
+                return res.status(400).json({ error: 'Valid item qty (> 0) and unit_price (>= 0) are required.' });
+            }
+
+            if (itemWhId !== parseInt(warehouse_id, 10)) {
+                const [[itemWh]] = await connection.execute(
+                    'SELECT id FROM warehouses WHERE id = ? AND branch_id = ?',
+                    [itemWhId, req.branchId]
+                );
+                if (!itemWh) {
+                    await connection.rollback();
+                    return res.status(400).json({ error: 'Item warehouse does not belong to the active branch.' });
+                }
+            }
+
+            const [[prod]] = await connection.execute(
+                'SELECT id, purchase_price FROM products WHERE id = ? AND is_deleted = 0',
+                [item.product_id]
+            );
+            if (!prod) {
+                await connection.rollback();
+                return res.status(404).json({ error: `Product ID ${item.product_id} not found.` });
+            }
+
+            const subtotal = roundCurrency(qty * unitPrice);
+            totalAmount = roundCurrency(totalAmount + subtotal);
+
+            let projectedBasePrice = 0;
+            let projectedCostTotal = 0;
+            let projectedProfit = 0;
+
+            if (item.inventory_id) {
+                const [[batch]] = await connection.execute(
+                    'SELECT id, COALESCE(unit_price, 0.00) AS unit_cost FROM warehouse_inventory WHERE id = ? AND warehouse_id = ? AND product_id = ? AND branch_id = ?',
+                    [item.inventory_id, itemWhId, item.product_id, req.branchId]
+                );
+                if (!batch) {
+                    await connection.rollback();
+                    return res.status(400).json({ error: `Selected batch ID ${item.inventory_id} was not found in the active branch/warehouse.` });
+                }
+                projectedBasePrice = roundCurrency(Number(batch.unit_cost) || 0);
+                projectedCostTotal = roundCurrency(projectedBasePrice * qty);
+                projectedProfit = projectedCostTotal > 0 ? roundCurrency(subtotal - projectedCostTotal) : 0;
+            } else {
+                const fifoEst = await estimateFifoCost(connection, {
+                    branchId: req.branchId,
+                    warehouseId: itemWhId,
+                    productId: item.product_id,
+                    qty,
+                    fallbackUnitCost: 0
+                });
+
+                if (fifoEst.allocatedQty > 0) {
+                    projectedBasePrice = fifoEst.weightedUnitCost;
+                    projectedCostTotal = fifoEst.estimatedCostTotal;
+                    projectedProfit = projectedCostTotal > 0 ? roundCurrency(subtotal - projectedCostTotal) : 0;
+                } else {
+                    projectedBasePrice = parseFloat(prod.purchase_price) || parseFloat(item.base_price) || 0;
+                    projectedCostTotal = roundCurrency(projectedBasePrice * qty);
+                    projectedProfit = projectedCostTotal > 0
+                        ? roundCurrency(subtotal - projectedCostTotal)
+                        : roundCurrency((parseFloat(item.profit_margin) || 0) * qty);
+                }
+            }
+
+            const margin = projectedBasePrice > 0
+                ? roundCurrency(unitPrice - projectedBasePrice)
+                : (parseFloat(item.profit_margin) || 0);
+
+            preparedItems.push({
+                product_id: item.product_id,
+                warehouse_id: itemWhId,
+                qty,
+                basePrice: projectedBasePrice,
+                unitPrice,
+                margin,
+                subtotal,
+                costTotal: projectedCostTotal,
+                profitAmount: projectedProfit,
+                inventory_id: item.inventory_id || null
+            });
         }
+
+        const orderNumber = await nextOrderCode();
 
         // Credit limit check BEFORE creating the order
         const newDebt = parseFloat(client.total_debt) + totalAmount;
@@ -329,26 +462,23 @@ const createOrder = async (req, res, next) => {
         );
         const orderId = orderResult.insertId;
 
-        // Insert order items — base_price is the cost price (purchase_price), unit_price is the selling price
-        for (const item of items) {
-            const qty = parseInt(item.qty);
-            const unitPrice = parseFloat(item.unit_price);
-            const basePrice = parseFloat(item.base_price) || 0;
-            const margin = parseFloat(item.profit_margin) || 0;
-            const subtotal = qty * unitPrice;
+        // Insert order items with projected FIFO cost & profit (locked cleanly to exact batch layers on dispatch)
+        for (const pItem of preparedItems) {
             await connection.execute(
-                `INSERT INTO order_items (order_id, product_id, warehouse_id, qty, base_price, unit_price, profit_margin, subtotal, inventory_id, branch_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                `INSERT INTO order_items (order_id, product_id, warehouse_id, qty, base_price, unit_price, profit_margin, subtotal, cost_total, profit_amount, is_dispatched_allocated, inventory_id, branch_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?)`,
                 [
                     orderId,
-                    item.product_id,
-                    item.warehouse_id || warehouse_id,
-                    qty,
-                    basePrice,
-                    unitPrice,
-                    margin,
-                    subtotal,
-                    item.inventory_id || null,
+                    pItem.product_id,
+                    pItem.warehouse_id,
+                    pItem.qty,
+                    pItem.basePrice,
+                    pItem.unitPrice,
+                    pItem.margin,
+                    pItem.subtotal,
+                    pItem.costTotal,
+                    pItem.profitAmount,
+                    pItem.inventory_id,
                     req.branchId || 1
                 ]
             );
@@ -386,49 +516,71 @@ const dispatchOrder = async (req, res, next) => {
         }
         if (order.status !== 'Pending') throw new Error('Order is not in Pending status');
 
-        // Inventory deduction (FEFO or strict batch)
-        const [items] = await connection.execute('SELECT * FROM order_items WHERE order_id = ?', [orderId]);
+        // Inventory deduction (strictly branch-scoped FIFO or strict batch) + exact batch COGS allocation
+        const targetBranchId = order.branch_id || req.branchId;
+        const [items] = await connection.execute('SELECT * FROM order_items WHERE order_id = ? FOR UPDATE', [orderId]);
 
         for (const item of items) {
             const reqWarehouseId = item.warehouse_id || order.warehouse_id;
             if (!reqWarehouseId) throw new Error('Order item does not have an assigned warehouse_id for dispatch.');
 
-            if (item.inventory_id) {
-                // Strict batch mode
-                const [[batch]] = await connection.execute(
-                    'SELECT id, current_stock FROM warehouse_inventory WHERE id = ? AND warehouse_id = ? AND product_id = ?',
-                    [item.inventory_id, reqWarehouseId, item.product_id]
-                );
-                if (!batch) throw new Error(`Batch ID ${item.inventory_id} not found for Product ${item.product_id}.`);
-                if (batch.current_stock < item.qty) throw new Error(`Insufficient stock in batch ID ${item.inventory_id}. Requested: ${item.qty}, Available: ${batch.current_stock}.`);
-                await connection.execute(
-                    'UPDATE warehouse_inventory SET current_stock = current_stock - ? WHERE id = ?',
-                    [item.qty, batch.id]
-                );
-            } else {
-                // AUTO FEFO
-                const [batches] = await connection.execute(
-                    'SELECT id, current_stock FROM warehouse_inventory WHERE warehouse_id = ? AND product_id = ? AND current_stock > 0 ORDER BY expiry_date ASC',
-                    [reqWarehouseId, item.product_id]
-                );
-                const totalStock = batches.reduce((s, b) => s + b.current_stock, 0);
-                if (totalStock < item.qty) throw new Error(`Insufficient stock for Product ID ${item.product_id}. Missing ${item.qty - totalStock} units.`);
+            const [[whRow]] = await connection.execute(
+                'SELECT id FROM warehouses WHERE id = ? AND branch_id = ?',
+                [reqWarehouseId, targetBranchId]
+            );
+            if (!whRow) throw new Error(`Warehouse ID ${reqWarehouseId} does not belong to order branch.`);
 
-                let remaining = item.qty;
-                for (const batch of batches) {
-                    if (remaining <= 0) break;
-                    const deduct = Math.min(batch.current_stock, remaining);
-                    await connection.execute(
-                        'UPDATE warehouse_inventory SET current_stock = current_stock - ? WHERE id = ?',
-                        [deduct, batch.id]
-                    );
-                    remaining -= deduct;
-                }
-            }
+            const fifoRes = await consumeFifoStock(connection, {
+                sourceType: 'order',
+                sourceId: order.id,
+                sourceItemId: item.id,
+                branchId: targetBranchId,
+                warehouseId: reqWarehouseId,
+                productId: item.product_id,
+                qty: item.qty,
+                sellingPrice: parseFloat(item.unit_price) || 0,
+                specificInventoryId: item.inventory_id || null
+            });
 
-            if (!item.warehouse_id) {
-                await connection.execute('UPDATE order_items SET warehouse_id = ? WHERE id = ?', [reqWarehouseId, item.id]);
-            }
+            const lineSubtotal = roundCurrency(
+                parseFloat(item.subtotal) || ((parseFloat(item.unit_price) || 0) * (parseInt(item.qty, 10) || 0))
+            );
+            const exactCostTotal = fifoRes.costTotal;
+            const exactBasePrice = fifoRes.weightedUnitCost;
+            const exactProfitAmount = fifoRes.hasAnyPositiveCost
+                ? roundCurrency(lineSubtotal - exactCostTotal)
+                : 0;
+            const exactMargin = exactBasePrice > 0
+                ? roundCurrency((parseFloat(item.unit_price) || 0) - exactBasePrice)
+                : 0;
+
+            await connection.execute(
+                `UPDATE order_items
+                 SET warehouse_id = ?,
+                     inventory_id = COALESCE(inventory_id, ?),
+                     batch_no = COALESCE(batch_no, ?),
+                     expiry_date = COALESCE(expiry_date, ?),
+                     base_price = ?,
+                     profit_margin = ?,
+                     cost_total = ?,
+                     profit_amount = ?,
+                     is_dispatched_allocated = TRUE
+                 WHERE id = ?`,
+                [
+                    reqWarehouseId,
+                    fifoRes.firstInventoryId,
+                    fifoRes.firstBatchNumber,
+                    fifoRes.firstExpiryDate,
+                    exactBasePrice,
+                    exactMargin,
+                    exactCostTotal,
+                    exactProfitAmount,
+                    item.id
+                ]
+            );
+
+            // Sync aggregate stock on products table
+            await connection.execute('UPDATE products SET quantity = quantity - ? WHERE id = ?', [item.qty, item.product_id]);
         }
 
         // Mark as dispatched — debt was already added at order creation, no double-count
@@ -454,10 +606,19 @@ const processReturn = async (req, res, next) => {
 
         if (!items || items.length === 0) throw new Error('No items provided for return.');
 
-        const [[order]] = await connection.execute('SELECT * FROM orders WHERE id = ?', [orderId]);
+        const [[order]] = await connection.execute('SELECT * FROM orders WHERE id = ? FOR UPDATE', [orderId]);
         if (!order) throw new Error('Order not found');
+
+        const role = req.user?.role ? req.user.role.toUpperCase() : '';
+        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        if (!isAdmin && order.branch_id !== req.branchId) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'Order not found in caller branch.' });
+        }
+
         if (order.status !== 'Dispatched') throw new Error('Only dispatched orders can be returned');
 
+        const targetBranchId = order.branch_id || req.branchId;
         const { client, isDoctor } = await resolveClient(
             connection,
             order.client_id ? `doc-${order.client_id}` : `pharm-${order.pharmacy_id}`
@@ -465,13 +626,15 @@ const processReturn = async (req, res, next) => {
         if (!client) throw new Error('Linked client/pharmacy no longer exists in database.');
 
         let totalReturnAmount = 0;
+        let totalReturnProfit = 0;
+        const processedReturnItems = [];
 
         for (const returnItem of items) {
-            const returnQty = parseInt(returnItem.return_qty) || 0;
+            const returnQty = parseInt(returnItem.return_qty, 10) || 0;
             if (returnQty <= 0) continue;
 
             const [[orderItem]] = await connection.execute(
-                'SELECT * FROM order_items WHERE id = ? AND order_id = ?',
+                'SELECT * FROM order_items WHERE id = ? AND order_id = ? FOR UPDATE',
                 [returnItem.item_id, orderId]
             );
             if (!orderItem) throw new Error(`Order item ID ${returnItem.item_id} not found.`);
@@ -479,37 +642,108 @@ const processReturn = async (req, res, next) => {
             const maxReturnable = orderItem.qty - (orderItem.returned_qty || 0);
             if (returnQty > maxReturnable) throw new Error(`Cannot return ${returnQty} for item ID ${returnItem.item_id}. Max returnable: ${maxReturnable}.`);
 
-            const itemReturnValue = returnQty * parseFloat(orderItem.unit_price);
-            totalReturnAmount += itemReturnValue;
-
+            const unitPrice = parseFloat(orderItem.unit_price) || 0;
+            const itemReturnValue = roundCurrency(returnQty * unitPrice);
             const itemWarehouseId = orderItem.warehouse_id || order.warehouse_id;
-            if (itemWarehouseId) {
-                const [check] = await connection.execute(
-                    'SELECT id FROM warehouse_inventory WHERE warehouse_id = ? AND product_id = ? AND expiry_date IS NULL AND batch_number IS NULL',
-                    [itemWarehouseId, orderItem.product_id]
-                );
-                if (check.length > 0) {
-                    await connection.execute(
-                        'UPDATE warehouse_inventory SET current_stock = current_stock + ? WHERE id = ?',
-                        [returnQty, check[0].id]
-                    );
-                } else {
-                    await connection.execute(
-                        'INSERT INTO warehouse_inventory (warehouse_id, product_id, current_stock, expiry_date, batch_number) VALUES (?, ?, ?, NULL, NULL)',
-                        [itemWarehouseId, orderItem.product_id, returnQty]
-                    );
-                }
-            }
+
+            const restoreRes = await restoreFifoAllocations(connection, {
+                sourceType: 'order',
+                sourceId: order.id,
+                sourceItemId: orderItem.id,
+                branchId: targetBranchId,
+                fallbackWarehouseId: itemWarehouseId,
+                productId: orderItem.product_id,
+                returnQty,
+                fallbackUnitCost: parseFloat(orderItem.base_price) || 0,
+                preferredBatchId: orderItem.inventory_id || null
+            });
+
+            const returnedCostTotal = restoreRes.restoredCostTotal;
+            const origWasZeroCost = (parseFloat(orderItem.base_price) || 0) <= 0
+                && (parseFloat(orderItem.cost_total) || 0) <= 0
+                && (parseFloat(orderItem.profit_amount) || 0) === 0
+                && (parseFloat(orderItem.profit_margin) || 0) === 0;
+            const itemReturnProfit = origWasZeroCost ? 0 : roundCurrency(itemReturnValue - returnedCostTotal);
+
+            totalReturnAmount = roundCurrency(totalReturnAmount + itemReturnValue);
+            totalReturnProfit = roundCurrency(totalReturnProfit + itemReturnProfit);
+
+            await connection.execute('UPDATE products SET quantity = COALESCE(quantity, 0) + ? WHERE id = ?', [returnQty, orderItem.product_id]);
 
             await connection.execute(
                 'UPDATE order_items SET returned_qty = COALESCE(returned_qty, 0) + ?, return_reason = ? WHERE id = ?',
                 [returnQty, returnItem.return_reason || null, orderItem.id]
             );
+
+            processedReturnItems.push({
+                order_item_id: orderItem.id,
+                product_id: orderItem.product_id,
+                batch_id: restoreRes.primaryBatchId || orderItem.inventory_id || null,
+                qty: returnQty,
+                unit_price: unitPrice,
+                cost_price: restoreRes.weightedRestoredUnitCost,
+                cost_total: returnedCostTotal,
+                total: itemReturnValue,
+                profit_amount: itemReturnProfit,
+                branch_id: targetBranchId
+            });
         }
 
-        if (totalReturnAmount > 0) {
+        if (totalReturnAmount > 0 || processedReturnItems.length > 0) {
+            // Log unified return record so Analytics & Returns History remain synchronized
+            const [[maxRow]] = await connection.execute(
+                `SELECT COALESCE(MAX(CAST(SPLIT_PART(return_number, '-', 3) AS INTEGER)), 1000) AS "maxRetCode"
+                 FROM returns
+                 WHERE return_number ~ '^RET-[0-9]{4}-[0-9]+$'`
+            );
+            const returnNumber = `RET-${new Date().getFullYear()}-${((maxRow && maxRow.maxRetCode) || 1000) + 1}`;
+            const [retRes] = await connection.execute(
+                `INSERT INTO returns (
+                    return_number, order_id, retail_sale_id, branch_id,
+                    client_id, pharmacy_id, total_amount, total_profit,
+                    return_reason, created_by, created_at
+                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+                [
+                    returnNumber,
+                    order.id,
+                    targetBranchId,
+                    order.client_id || null,
+                    order.pharmacy_id || null,
+                    totalReturnAmount,
+                    totalReturnProfit,
+                    req.body.return_reason || 'مرتجع طلب عميل',
+                    req.user?.userId || req.user?.id || null
+                ]
+            );
+            const returnId = retRes.insertId;
+
+            for (const pItem of processedReturnItems) {
+                await connection.execute(
+                    `INSERT INTO return_items (
+                        return_id, order_item_id, retail_sale_item_id, product_id,
+                        batch_id, qty, unit_price, cost_price, cost_total, total, profit_amount,
+                        branch_id, created_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+                    [
+                        returnId,
+                        pItem.order_item_id,
+                        pItem.product_id,
+                        pItem.batch_id,
+                        pItem.qty,
+                        pItem.unit_price,
+                        pItem.cost_price,
+                        pItem.cost_total,
+                        pItem.total,
+                        pItem.profit_amount,
+                        pItem.branch_id
+                    ]
+                );
+            }
+
             // Negative amount = debt reduction
-            await updateClientDebt(connection, client, isDoctor, -totalReturnAmount, 'RETURN', orderId, req.branchId);
+            if (totalReturnAmount > 0) {
+                await updateClientDebt(connection, client, isDoctor, -totalReturnAmount, 'RETURN', orderId, targetBranchId);
+            }
 
             const [allItems] = await connection.execute(
                 'SELECT qty, COALESCE(returned_qty, 0) as returned_qty FROM order_items WHERE order_id = ?',

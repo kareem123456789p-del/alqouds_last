@@ -21,7 +21,6 @@ async function setup() {
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 name VARCHAR(150) NOT NULL,
                 location VARCHAR(200) NOT NULL,
-                capacity INT DEFAULT 10000,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         `);
@@ -60,10 +59,10 @@ async function setup() {
         const [rows] = await conn.execute('SELECT COUNT(*) as cnt FROM warehouses');
         if (rows[0].cnt === 0) {
             await conn.execute(`
-                INSERT INTO warehouses (name, location, capacity) VALUES
-                ('Central Storage A', 'Jerusalem Sector 4', 10000),
-                ('Emergency Depot', 'Hebron Mobile Unit', 3000),
-                ('Regional Hub', 'Ramallah Central', 7500)
+                INSERT INTO warehouses (name, location) VALUES
+                ('Central Storage A', 'Jerusalem Sector 4'),
+                ('Emergency Depot', 'Hebron Mobile Unit'),
+                ('Regional Hub', 'Ramallah Central')
             `);
             console.log('✅ Sample warehouses seeded.');
         } else {

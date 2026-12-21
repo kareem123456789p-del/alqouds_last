@@ -16,7 +16,7 @@ const dashboardCards = [
     { title: 'الصادرات', desc: 'التوزيع الصادر', icon: 'fa-file-export', color: '#fff7ed', iconColor: '#c2410c' },
 
     { title: 'الموردين', desc: 'البائعين والشركاء', icon: 'fa-handshake', color: '#fefce8', iconColor: '#ca8a04', action: "window.location.href='suppliers.html'" },
-    { title: 'الموظفين', desc: 'إدارة الكادر', icon: 'fa-users', color: '#eff6ff', iconColor: '#2563eb', action: "window.location.href='staff_directory.html'" },
+    { title: 'الموظفين', desc: 'إدارة الكادر', icon: 'fa-users', color: '#eff6ff', iconColor: '#2563eb', action: "window.location.href='staff_directory.html'", cssClass: 'staff-card' },
     { title: 'المسحوبات', desc: 'التتبع المالي', icon: 'fa-money-bill-wave', color: '#f0fdf4', iconColor: '#15803d', action: "window.location.href='withdrawals.html'", cssClass: 'finance-card' },
     { title: 'التحصيلات', desc: 'إدارة المدفوعات وديون العملاء', icon: 'fa-hand-holding-dollar', color: '#e0f2fe', iconColor: '#0284c7', action: "window.location.href='collections.html'", cssClass: 'collections-card' },
     { title: 'التقارير', desc: 'التحليلات والرؤى', icon: 'fa-chart-bar', color: '#f3f4f6', iconColor: '#4b5563', action: "window.location.href='analytics.html'", link: 'analytics.html', cssClass: 'analytics-card' },
@@ -137,6 +137,20 @@ async function loadDashboard() {
         analyticsLinks.forEach(link => {
             const hasAnalyticsAccess = isAdmin || (Array.isArray(perms) && perms.includes('can_manage_analytics'));
             link.style.display = hasAnalyticsAccess ? '' : 'none';
+        });
+
+        // 6. Staff Card RBAC
+        const hasStaffAccess = isAdmin || (Array.isArray(perms) && perms.includes('can_manage_staff'));
+        const staffCard = document.querySelector('.staff-card');
+        if (staffCard) {
+            staffCard.style.display = hasStaffAccess ? '' : 'none';
+            console.log('[STAFF CARD VISIBILITY]: Set to', staffCard.style.display || 'visible(default)', 'hasStaffAccess:', hasStaffAccess);
+        }
+
+        // 7. Any staff directory navigation links
+        const staffLinks = document.querySelectorAll('a[href*="staff_directory.html"], .staff-link');
+        staffLinks.forEach(link => {
+            link.style.display = hasStaffAccess ? '' : 'none';
         });
     })();
 
@@ -732,13 +746,12 @@ function openProductModal() {
     document.getElementById('addProductModal').style.display = 'flex';
 }
 
-function openEditProductModal(id, name, price, quantity, expiryDate) {
+function openEditProductModal(id, name, _price, quantity, expiryDate) {
     document.getElementById('productModalTitle').innerHTML = '<i class="fa-solid fa-pen-to-square"></i> تعديل المنتج';
     document.getElementById('productSubmitBtn').textContent = 'تحديث المنتج';
 
     document.getElementById('productId').value = id;
     document.querySelector('input[name="name"]').value = name;
-    if(document.querySelector('input[name="price"]')) document.querySelector('input[name="price"]').value = price;
     
     // We try to fill the unit data from allInventory if available
     const product = typeof allInventory !== 'undefined' ? allInventory.find(p => p.id == id) : null;
@@ -767,7 +780,10 @@ async function submitProductForm(event) {
     const formData = new FormData(event.target);
     const id = formData.get('id');
 
-    const productData = { name: formData.get('name'), price: formData.get('price'), base_uom: formData.get('base_uom'), has_bulk: formData.get('has_bulk_uom') === 'on'
+    const productData = {
+        name: formData.get('name'),
+        base_uom: formData.get('base_uom'),
+        has_bulk: formData.get('has_bulk_uom') === 'on'
     };
     
     if (productData.has_bulk) {

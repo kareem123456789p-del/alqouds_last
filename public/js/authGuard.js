@@ -77,6 +77,23 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return;
             }
         }
+
+        // Route-level page protection: Staff Directory page
+        const hasStaffAccess = isAdmin || (Array.isArray(perms) && perms.includes('can_manage_staff'));
+        if (path.endsWith('staff_directory.html') || path.includes('/staff_directory.html')) {
+            if (!hasStaffAccess) {
+                console.warn('[AUTH GUARD]: User lacks can_manage_staff permission. Redirecting to index.');
+                window.location.href = '/index.html';
+                return;
+            }
+        }
+
+        // Hide staff_directory.html sidebar/navigation links on all guarded pages if unauthorized
+        if (!hasStaffAccess) {
+            document.querySelectorAll('a[href*="staff_directory.html"], .staff-link').forEach(link => {
+                link.style.display = 'none';
+            });
+        }
     } catch (err) {
         console.error('Auth Guard: check failed:', err);
         window.location.href = '/login.html';

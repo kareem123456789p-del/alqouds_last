@@ -131,6 +131,12 @@ const UNDOCUMENTED_BUT_REQUIRED_MIGRATIONS = [
   'migrate_supplier_payments.js',
   // Decision 7B: supplier soft-delete archiving
   'migrate_supplier_soft_delete.js',
+  // FIFO per-batch cost layers & allocation tracking
+  'migrate_fifo_batch_cost_layers.js',
+  // Remove obsolete warehouse capacity column
+  'migrate_remove_warehouse_capacity.js',
+  // Staff Directory RBAC permission
+  'migrate_staff_permission.js',
 ];
 
 function runMigrations(list) {
@@ -213,7 +219,7 @@ async function verify() {
     'client_transactions', 'payments', 'retail_shifts', 'retail_sales',
     'retail_sale_items', 'stock_transfers', 'stock_transfer_items',
     'stock_audit_logs', 'returns', 'return_items', 'employee_withdrawals',
-    'supplier_payments',
+    'supplier_payments', 'inventory_batch_allocations',
   ];
   // Columns the controllers write unconditionally.
   const requiredColumns = [
@@ -222,7 +228,19 @@ async function verify() {
     ['orders', 'branch_id'],
     ['orders', 'created_by'],
     ['order_items', 'branch_id'],
+    ['order_items', 'cost_total'],
+    ['order_items', 'profit_amount'],
+    ['order_items', 'is_dispatched_allocated'],
+    ['retail_sales', 'created_by'],
+    ['retail_sales', 'payment_method'],
+    ['retail_sales', 'discount_amount'],
+    ['retail_sales', 'amount_paid'],
+    ['retail_sales', 'change_due'],
     ['retail_sale_items', 'branch_id'],
+    ['retail_sale_items', 'warehouse_id'],
+    ['retail_sale_items', 'cost_total'],
+    ['import_logs', 'warehouse_inventory_id'],
+    ['return_items', 'cost_total'],
     ['supplier_transactions', 'branch_id'],
     ['warehouse_inventory', 'branch_id'],
     ['client_transactions', 'branch_id'],

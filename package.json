@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node app.js",
     "dev": "nodemon app.js",
+    "migrate": "node migrations/index.js",
+    "migrate:status": "node migrations/index.js --status",
     "test": "jest --runInBand",
     "test:int": "jest --runInBand tests/integration",
     "test:e2e": "playwright test",

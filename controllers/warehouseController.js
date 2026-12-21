@@ -44,14 +44,13 @@ const getWarehouses = async (req, res, next) => {
                 w.id,
                 w.name,
                 w.location,
-                w.capacity,
                 COALESCE(SUM(CASE WHEN p.is_active = 1 AND p.is_deleted = 0 THEN wi.current_stock ELSE 0 END), 0) AS total_stock,
                 COUNT(DISTINCT CASE WHEN p.is_active = 1 AND p.is_deleted = 0 THEN wi.product_id END) AS product_count
             FROM warehouses w
             LEFT JOIN warehouse_inventory wi ON wi.warehouse_id = w.id AND wi.branch_id = ${req.branchId}
             LEFT JOIN products p ON wi.product_id = p.id
             WHERE w.branch_id = ${req.branchId}
-            GROUP BY w.id, w.name, w.location, w.capacity
+            GROUP BY w.id, w.name, w.location
             ORDER BY w.id
         `);
         res.json(rows);
@@ -120,12 +119,12 @@ const getMovements = async (req, res, next) => {
 
 /**
  * POST /api/warehouse
- * Body: { name, location, capacity }
+ * Body: { name, location }
  * branch_id is STRICTLY taken from req.branchId (set by branchScope middleware).
  * DO NOT read branch_id from req.body.
  */
 const createWarehouse = async (req, res, next) => {
-    const { name, location, capacity } = req.body;
+    const { name, location } = req.body;
     const branchId = req.branchId;
 
     if (!name) {
@@ -136,11 +135,11 @@ const createWarehouse = async (req, res, next) => {
     }
 
     const query = `
-        INSERT INTO warehouses (name, location, capacity, branch_id)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id, name, location, capacity, 0 AS total_stock, 0 AS product_count;
+        INSERT INTO warehouses (name, location, branch_id)
+        VALUES ($1, $2, $3)
+        RETURNING id, name, location, 0 AS total_stock, 0 AS product_count;
     `;
-    const values = [name.trim(), location ? location.trim() : null, parseInt(capacity, 10) || 10000, branchId];
+    const values = [name.trim(), location ? location.trim() : null, branchId];
 
     try {
         // Use pool.query directly with postgres variables
@@ -168,19 +167,19 @@ const createWarehouse = async (req, res, next) => {
 
 /**
  * PUT /api/warehouse/:id
- * Body: { name, location, capacity }
+ * Body: { name, location }
  * Scoped to the user's branch — cannot edit warehouses belonging to other branches.
  */
 const updateWarehouse = async (req, res, next) => {
     const { id } = req.params;
-    const { name, location, capacity } = req.body;
+    const { name, location } = req.body;
     if (!name || !location) {
         return res.status(400).json({ error: 'Name and location are required.' });
     }
     try {
         const [result] = await pool.execute(
-            'UPDATE warehouses SET name = ?, location = ?, capacity = ? WHERE id = ? AND branch_id = ?',
-            [name.trim(), location.trim(), parseInt(capacity) || 10000, id, req.branchId]
+            'UPDATE warehouses SET name = ?, location = ? WHERE id = ? AND branch_id = ?',
+            [name.trim(), location.trim(), id, req.branchId]
         );
         if (result.affectedRows === 0) {
             return res.status(404).json({ error: 'Warehouse not found' });

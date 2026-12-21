@@ -73,18 +73,16 @@ async function loadWarehouses() {
 
 function renderWarehouseCards(warehouses) {
     warehouseGrid.innerHTML = warehouses.map(wh => {
-        const fillPct = Math.min(Math.round((wh.total_stock / wh.capacity) * 100), 100);
+        const stockCount = Number(wh.total_stock || 0).toLocaleString();
+        const prodCount = Number(wh.product_count || 0);
         return `
         <div class="warehouse-card" id="wh-card-${wh.id}" onclick="selectWarehouse(${wh.id}, '${escapeHtml(wh.name)}')">
             <div class="wh-check"><i class="fa-solid fa-check"></i></div>
             <div class="wh-icon"><i class="fa-solid fa-warehouse"></i></div>
             <div class="wh-name">${escapeHtml(wh.name)}</div>
-            <div class="wh-loc">${escapeHtml(wh.location)}</div>
-            <div class="wh-capacity-label">Capacity</div>
-            <div class="capacity-bar-bg">
-                <div class="capacity-bar-fill" style="width:${fillPct}%"></div>
-            </div>
-            <div class="capacity-pct">${fillPct}% Full</div>
+            <div class="wh-loc">${escapeHtml(wh.location || '')}</div>
+            <div class="wh-stock-label">Current Stock</div>
+            <div class="wh-stock-summary">${stockCount} Units · ${prodCount} Products</div>
         </div>`;
     }).join('');
 }
