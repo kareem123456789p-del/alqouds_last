@@ -9,6 +9,7 @@ SET client_min_messages = warning;
 -- ──────────────────────────────────────────────────────────────
 -- PASS 0 — Drop all tables (safe re-run)
 -- ──────────────────────────────────────────────────────────────
+DROP TABLE IF EXISTS supplier_payments CASCADE;
 DROP TABLE IF EXISTS payments CASCADE;
 DROP TABLE IF EXISTS retail_sale_items CASCADE;
 DROP TABLE IF EXISTS retail_sales CASCADE;
@@ -26,6 +27,7 @@ DROP TABLE IF EXISTS pharmacies CASCADE;
 DROP TABLE IF EXISTS doctors CASCADE;
 DROP TABLE IF EXISTS products CASCADE;
 DROP TABLE IF EXISTS warehouses CASCADE;
+DROP TABLE IF EXISTS branches CASCADE;
 DROP TABLE IF EXISTS uom CASCADE;
 DROP TABLE IF EXISTS transfer_logs CASCADE;
 
@@ -38,11 +40,19 @@ CREATE TABLE uom (
     name VARCHAR(50) NOT NULL UNIQUE
 );
 
+CREATE TABLE branches (
+    id         SERIAL PRIMARY KEY,
+    name       VARCHAR(100) NOT NULL,
+    address    TEXT,
+    phone      VARCHAR(50),
+    is_active  BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE warehouses (
     id         SERIAL PRIMARY KEY,
     name       VARCHAR(100) NOT NULL,
     location   VARCHAR(255)          DEFAULT NULL,
-    capacity   INT          NOT NULL DEFAULT 10000,
     created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -151,6 +161,7 @@ CREATE TABLE orders (
     pharmacy_id       INT                    DEFAULT NULL REFERENCES pharmacies(id) ON DELETE SET NULL,
     warehouse_id      INT                    DEFAULT NULL REFERENCES warehouses(id) ON DELETE SET NULL,
     staff_id          INT                    DEFAULT NULL,
+    created_by        INT                    DEFAULT NULL REFERENCES staff(id) ON DELETE SET NULL,
     expected_delivery DATE                   DEFAULT NULL,
     total_amount      DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     status            VARCHAR(50)   NOT NULL DEFAULT 'Pending',
@@ -173,7 +184,8 @@ CREATE TABLE order_items (
     profit_margin DECIMAL(5,2)           DEFAULT 0.00,
     discount      DECIMAL(10,2)          DEFAULT 0.00,
     tax           DECIMAL(10,2)          DEFAULT 0.00,
-    subtotal      DECIMAL(12,2) NOT NULL DEFAULT 0.00
+    subtotal      DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    branch_id     INT                    DEFAULT 1
 );
 
 CREATE TABLE client_transactions (
@@ -183,7 +195,8 @@ CREATE TABLE client_transactions (
     type         VARCHAR(50)            DEFAULT NULL,
     amount       DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     reference_id INT                    DEFAULT NULL,
-    date         TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP
+    date         TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    branch_id    INT                    DEFAULT 1
 );
 
 CREATE TABLE supplier_transactions (
@@ -192,7 +205,8 @@ CREATE TABLE supplier_transactions (
     import_log_id    INT                    DEFAULT NULL REFERENCES import_logs(id) ON DELETE SET NULL,
     total_amount     DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     transaction_type VARCHAR(50)            DEFAULT NULL,
-    created_at       TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at       TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    branch_id        INT                    DEFAULT 1
 );
 
 CREATE TABLE employee_withdrawals (
@@ -225,6 +239,11 @@ CREATE TABLE retail_sales (
     shift_id INT NOT NULL REFERENCES retail_shifts(id) ON DELETE CASCADE,
     total_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     profit_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    created_by INT DEFAULT NULL REFERENCES staff(id) ON DELETE SET NULL,
+    payment_method VARCHAR(50) DEFAULT 'cash',
+    discount_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    amount_paid DECIMAL(12,2) DEFAULT NULL,
+    change_due DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -235,7 +254,8 @@ CREATE TABLE retail_sale_items (
     qty INT NOT NULL,
     cost_price DECIMAL(10,2) NOT NULL DEFAULT 0.00,
     selling_price DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-    profit_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00
+    profit_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    branch_id INT DEFAULT 1
 );
 
 CREATE TABLE payments (
@@ -246,6 +266,17 @@ CREATE TABLE payments (
     payment_method VARCHAR(50) DEFAULT 'Cash',
     reference_no VARCHAR(100) DEFAULT NULL,
     notes TEXT DEFAULT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE supplier_payments (
+    id SERIAL PRIMARY KEY,
+    supplier_id INT NOT NULL REFERENCES local_suppliers(id) ON DELETE CASCADE,
+    amount NUMERIC(15,2) NOT NULL,
+    payment_method VARCHAR(50) DEFAULT 'cash',
+    reference_no VARCHAR(100) DEFAULT NULL,
+    notes TEXT DEFAULT NULL,
+    branch_id INT DEFAULT 1 REFERENCES branches(id),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

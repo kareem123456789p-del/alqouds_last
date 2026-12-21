@@ -17,14 +17,13 @@ router.get('/warehouses', async (req, res) => {
                 w.id,
                 w.name,
                 w.location,
-                w.capacity,
                 COALESCE(SUM(CASE WHEN p.is_active = 1 AND p.is_deleted = 0 THEN wi.current_stock ELSE 0 END), 0) AS total_stock,
                 COUNT(DISTINCT CASE WHEN p.is_active = 1 AND p.is_deleted = 0 THEN wi.product_id END) AS product_count
             FROM warehouses w
             LEFT JOIN warehouse_inventory wi ON wi.warehouse_id = w.id AND wi.branch_id = ?
             LEFT JOIN products p ON wi.product_id = p.id
             WHERE w.branch_id = ?
-            GROUP BY w.id, w.name, w.location, w.capacity
+            GROUP BY w.id, w.name, w.location
             ORDER BY w.id
         `, [req.branchId, req.branchId]);
         res.json(rows);

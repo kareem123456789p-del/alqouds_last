@@ -13,7 +13,33 @@ let searchTerm = '';
 // ──────────────────────────────────────────────
 // Bootstrap
 // ──────────────────────────────────────────────
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+    // Secondary RBAC guard: verify user has staff directory access before loading data
+    let user = window.__alqudsUser;
+    if (!user) {
+        try {
+            const checkRes = await fetch('/api/auth/check', { credentials: 'same-origin' });
+            if (checkRes.ok) {
+                user = await checkRes.json();
+                window.__alqudsUser = user;
+            }
+        } catch (e) { /* authGuard.js handles redirect */ }
+    }
+    if (user) {
+        const role = user.role ? user.role.toUpperCase() : '';
+        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        let perms = user.permissions || [];
+        if (typeof perms === 'string') {
+            try { perms = JSON.parse(perms); } catch (e) { perms = []; }
+        }
+        const hasStaffAccess = isAdmin || (Array.isArray(perms) && perms.includes('can_manage_staff'));
+        if (!hasStaffAccess) {
+            console.warn('[STAFF RBAC]: User lacks can_manage_staff permission. Redirecting.');
+            window.location.href = '/index.html';
+            return;
+        }
+    }
+
     loadStats();
     loadStaff();
 

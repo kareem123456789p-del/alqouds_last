@@ -1,5 +1,53 @@
 const pool = require('../db');
 
+function canAccessCrossBranchAnalytics(user) {
+    if (!user) return false;
+    const role = (user.role || '').toUpperCase();
+    if (role === 'ADMIN' || role === 'SUPER ADMIN') return true;
+    const perms = user.permissions || [];
+    return (role === 'BRANCH_MANAGER' && perms.includes('can_manage_analytics'));
+}
+
+const ANALYTICS_ORDER_SALES_STATUS_COND =
+    "(LOWER(o.status) IN ('completed', 'dispatched', 'paid', 'approved', 'confirmed', 'delivered') OR (LOWER(o.status) = 'returned' AND EXISTS (SELECT 1 FROM returns rx WHERE rx.order_id = o.id)))";
+
+const ANALYTICS_ORDER_STATUS_OR_NULL_COND =
+    "(LOWER(o.status) IN ('completed', 'dispatched', 'paid', 'approved', 'confirmed', 'delivered') OR o.status IS NULL OR (LOWER(o.status) = 'returned' AND EXISTS (SELECT 1 FROM returns rx WHERE rx.order_id = o.id)))";
+
+const ORDER_ITEM_PROFIT_EXPR = `
+    CASE
+        WHEN oi.is_dispatched_allocated = TRUE THEN COALESCE(oi.profit_amount, 0)
+        WHEN COALESCE(oi.cost_total, 0) > 0 OR COALESCE(oi.profit_amount, 0) <> 0 THEN COALESCE(oi.profit_amount, 0)
+        WHEN COALESCE(oi.base_price, 0) > 0 THEN (COALESCE(oi.unit_price, 0) - oi.base_price) * COALESCE(oi.qty, 1)
+        WHEN COALESCE(oi.profit_margin, 0) > 0 AND oi.profit_margin < 1 THEN (COALESCE(oi.unit_price, 0) * oi.profit_margin) * COALESCE(oi.qty, 1)
+        WHEN COALESCE(oi.profit_margin, 0) >= 1 THEN oi.profit_margin * COALESCE(oi.qty, 1)
+        ELSE 0
+    END
+`;
+
+const ORDER_ITEM_COGS_EXPR = `
+    CASE
+        WHEN oi.is_dispatched_allocated = TRUE THEN COALESCE(oi.cost_total, 0)
+        WHEN COALESCE(oi.cost_total, 0) > 0 THEN oi.cost_total
+        ELSE COALESCE(oi.base_price, 0) * COALESCE(oi.qty, 1)
+    END
+`;
+
+const RETAIL_ITEM_COGS_EXPR = `
+    CASE
+        WHEN rsi.cost_total IS NOT NULL AND ABS(rsi.cost_total) > 0 THEN
+            CASE WHEN rsi.qty < 0 THEN -ABS(rsi.cost_total) ELSE ABS(rsi.cost_total) END
+        ELSE COALESCE(rsi.cost_price, 0) * COALESCE(rsi.qty, 0)
+    END
+`;
+
+const RETURN_ITEM_COGS_EXPR = `
+    CASE
+        WHEN ri.cost_total IS NOT NULL AND ABS(ri.cost_total) > 0 THEN ri.cost_total
+        ELSE COALESCE(ri.cost_price, 0) * COALESCE(ri.qty, 0)
+    END
+`;
+
 /**
  * GET /api/analytics/summary
  * 
@@ -12,18 +60,17 @@ const pool = require('../db');
 const getSummary = async (req, res, next) => {
     try {
         // ── Determine effective branch filter ──────────────────────────────
-        const role = (req.user.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
         
         let branchFilter = '';
         let branchParams = [];
         const requestedBranch = req.query.branch_id;
 
-        if (requestedBranch === 'all' && isAdmin) {
-            // Admin selected "All Branches" → no branch filter
+        if (requestedBranch === 'all' && canCrossBranch) {
+            // Admin or authorized branch manager selected "All Branches" → no branch filter
             branchFilter = '';
             branchParams = [];
-        } else if (requestedBranch && requestedBranch !== 'all') {
+        } else if (requestedBranch && requestedBranch !== 'all' && canCrossBranch) {
             branchFilter = 'branch_id = $1';
             branchParams = [parseInt(requestedBranch, 10)];
         } else {
@@ -66,7 +113,7 @@ const getSummary = async (req, res, next) => {
         };
 
         // ── 1. TOTAL SALES (Orders + Retail POS Sales - Returns) ─────────────
-        const salesStatusCond = "LOWER(o.status) IN ('completed', 'dispatched', 'paid', 'approved', 'confirmed', 'delivered')";
+        const salesStatusCond = ANALYTICS_ORDER_SALES_STATUS_COND;
         
         // 1a. Order-based sales (wholesale / customer orders)
         const currentSalesWhere = where('o', currentDateFilter ? `o.created_at ${currentDateFilter}` : null, currentDateParams, 'orders');
@@ -99,7 +146,7 @@ const getSummary = async (req, res, next) => {
         );
         const currentReturnsTotal = parseFloat(currentReturnsRows[0]?.total_returned || 0);
         const currentReturnsProfit = parseFloat(currentReturnsRows[0]?.profit_returned || 0);
-        totalSales = Math.max(0, totalSales - currentReturnsTotal);
+        totalSales = Math.round(Math.max(0, totalSales - currentReturnsTotal) * 100) / 100;
 
         // Previous period sales for growth %
         const prevSalesWhere = where('o', prevDateFilter ? `o.created_at ${prevDateFilter}` : null, prevDateParams, 'orders');
@@ -138,7 +185,7 @@ const getSummary = async (req, res, next) => {
 
         // Per-branch breakdown (for the B1/B2 sub-labels)
         const branchBreakdown = [];
-        if (requestedBranch === 'all' && isAdmin) {
+        if (requestedBranch === 'all' && canCrossBranch) {
             // Combine orders + retail_sales - returns per branch using UNION ALL
             const [brRows] = await pool.execute(
                 `SELECT b.name, GREATEST(0, COALESCE(SUM(s.amount), 0)) AS total
@@ -164,24 +211,20 @@ const getSummary = async (req, res, next) => {
             brRows.forEach(r => branchBreakdown.push({ name: r.name, total: parseFloat(r.total) }));
         }
 
-        // ── 2. TOTAL NET PROFIT (from order_items profit margin + retail profit - returns profit) ──
+        // ── 2. TOTAL NET PROFIT & COGS (batch-accurate FIFO costs minus returns) ──
         const profitCurrentWhere = where('o', currentDateFilter ? `o.created_at ${currentDateFilter}` : null, currentDateParams, 'order_items');
         const [profitRows] = await pool.execute(
-            `SELECT COALESCE(SUM(
-                CASE 
-                    WHEN oi.base_price > 0 THEN (oi.unit_price - oi.base_price) * oi.qty
-                    WHEN oi.profit_margin > 0 AND oi.profit_margin < 1 THEN (oi.unit_price * oi.profit_margin) * oi.qty
-                    ELSE oi.profit_margin * oi.qty
-                END
-             ), 0) AS order_profit
+            `SELECT COALESCE(SUM(${ORDER_ITEM_PROFIT_EXPR}), 0) AS order_profit,
+                    COALESCE(SUM(${ORDER_ITEM_COGS_EXPR}), 0) AS order_cogs
              FROM order_items oi
              JOIN orders o ON oi.order_id = o.id
              ${profitCurrentWhere.clause}${profitCurrentWhere.clause ? ' AND' : ' WHERE'} ${salesStatusCond}`,
             profitCurrentWhere.params
         );
         let totalNetProfit = parseFloat(profitRows[0].order_profit || 0);
+        let totalCogs = parseFloat(profitRows[0].order_cogs || 0);
 
-        // Add retail profit
+        // Add retail profit & COGS
         const retailProfitWhere = where('rs', currentDateFilter ? `rs.created_at ${currentDateFilter}` : null, currentDateParams, 'retail_sales');
         const [retailProfitRows] = await pool.execute(
             `SELECT COALESCE(SUM(rs.profit_amount), 0) AS retail_profit
@@ -191,30 +234,47 @@ const getSummary = async (req, res, next) => {
         );
         totalNetProfit += parseFloat(retailProfitRows[0].retail_profit || 0);
 
-        // Deduct returns profit
-        totalNetProfit = Math.max(0, totalNetProfit - currentReturnsProfit);
+        const retailCogsWhere = where('rs', currentDateFilter ? `rs.created_at ${currentDateFilter}` : null, currentDateParams, 'retail_sales');
+        const [retailCogsRows] = await pool.execute(
+            `SELECT COALESCE(SUM(${RETAIL_ITEM_COGS_EXPR}), 0) AS retail_cogs
+             FROM retail_sale_items rsi
+             JOIN retail_sales rs ON rsi.sale_id = rs.id
+             ${retailCogsWhere.clause}`,
+            retailCogsWhere.params
+        );
+        totalCogs += parseFloat(retailCogsRows[0]?.retail_cogs || 0);
+
+        // Deduct returned COGS & returned profit
+        const returnsCogsWhere = where('r', currentDateFilter ? `r.created_at ${currentDateFilter}` : null, currentDateParams, 'returns');
+        const [returnsCogsRows] = await pool.execute(
+            `SELECT COALESCE(SUM(${RETURN_ITEM_COGS_EXPR}), 0) AS returned_cogs
+             FROM return_items ri
+             JOIN returns r ON ri.return_id = r.id
+             ${returnsCogsWhere.clause}`,
+            returnsCogsWhere.params
+        );
+        const currentReturnsCogs = parseFloat(returnsCogsRows[0]?.returned_cogs || 0);
+
+        totalNetProfit = Math.round(Math.max(0, totalNetProfit - currentReturnsProfit) * 100) / 100;
+        totalCogs = Math.round(Math.max(0, totalCogs - currentReturnsCogs) * 100) / 100;
 
         // Profit margin percentage
         const profitMarginPct = totalSales > 0 ? (totalNetProfit / totalSales * 100) : 0;
 
-        // Previous period profit for growth
+        // Previous period profit & COGS for growth
         const profitPrevWhere = where('o', prevDateFilter ? `o.created_at ${prevDateFilter}` : null, prevDateParams, 'order_items');
         const [prevProfitRows] = await pool.execute(
-            `SELECT COALESCE(SUM(
-                CASE 
-                    WHEN oi.base_price > 0 THEN (oi.unit_price - oi.base_price) * oi.qty
-                    WHEN oi.profit_margin > 0 AND oi.profit_margin < 1 THEN (oi.unit_price * oi.profit_margin) * oi.qty
-                    ELSE oi.profit_margin * oi.qty
-                END
-             ), 0) AS order_profit
+            `SELECT COALESCE(SUM(${ORDER_ITEM_PROFIT_EXPR}), 0) AS order_profit,
+                    COALESCE(SUM(${ORDER_ITEM_COGS_EXPR}), 0) AS order_cogs
              FROM order_items oi
              JOIN orders o ON oi.order_id = o.id
              ${profitPrevWhere.clause}${profitPrevWhere.clause ? ' AND' : ' WHERE'} ${salesStatusCond}`,
             profitPrevWhere.params
         );
         let prevNetProfit = parseFloat(prevProfitRows[0].order_profit || 0);
+        let prevCogs = parseFloat(prevProfitRows[0].order_cogs || 0);
 
-        // Previous period retail profit
+        // Previous period retail profit & COGS
         const retailProfitPrevWhere = where('rs', prevDateFilter ? `rs.created_at ${prevDateFilter}` : null, prevDateParams, 'retail_sales');
         const [prevRetailProfitRows] = await pool.execute(
             `SELECT COALESCE(SUM(rs.profit_amount), 0) AS retail_profit
@@ -224,10 +284,30 @@ const getSummary = async (req, res, next) => {
         );
         prevNetProfit += parseFloat(prevRetailProfitRows[0].retail_profit || 0);
 
-        // Deduct prev returns profit
-        prevNetProfit = Math.max(0, prevNetProfit - prevReturnsProfit);
+        const [prevRetailCogsRows] = await pool.execute(
+            `SELECT COALESCE(SUM(${RETAIL_ITEM_COGS_EXPR}), 0) AS retail_cogs
+             FROM retail_sale_items rsi
+             JOIN retail_sales rs ON rsi.sale_id = rs.id
+             ${retailProfitPrevWhere.clause}`,
+            retailProfitPrevWhere.params
+        );
+        prevCogs += parseFloat(prevRetailCogsRows[0]?.retail_cogs || 0);
+
+        const returnsCogsPrevWhere = where('r', prevDateFilter ? `r.created_at ${prevDateFilter}` : null, prevDateParams, 'returns');
+        const [prevReturnsCogsRows] = await pool.execute(
+            `SELECT COALESCE(SUM(${RETURN_ITEM_COGS_EXPR}), 0) AS returned_cogs
+             FROM return_items ri
+             JOIN returns r ON ri.return_id = r.id
+             ${returnsCogsPrevWhere.clause}`,
+            returnsCogsPrevWhere.params
+        );
+        const prevReturnsCogs = parseFloat(prevReturnsCogsRows[0]?.returned_cogs || 0);
+
+        prevNetProfit = Math.round(Math.max(0, prevNetProfit - prevReturnsProfit) * 100) / 100;
+        prevCogs = Math.round(Math.max(0, prevCogs - prevReturnsCogs) * 100) / 100;
 
         const profitGrowth = prevNetProfit > 0 ? ((totalNetProfit - prevNetProfit) / prevNetProfit * 100) : 0;
+        const cogsGrowth = prevCogs > 0 ? ((totalCogs - prevCogs) / prevCogs * 100) : 0;
 
         // ── 3. TOTAL PURCHASES (import_logs total cost) ──
         const purchaseCurrentWhere = where('il', currentDateFilter ? `il.created_at ${currentDateFilter}` : null, currentDateParams);
@@ -298,11 +378,12 @@ const getSummary = async (req, res, next) => {
         const inventoryValue = parseFloat(invRows[0].total_value || 0);
         const totalSKUs = parseInt(invRows[0].total_skus || 0, 10);
 
-        // Branch count for inventory display
+        // Branch count for inventory display (strictly scoped to caller/requested branch filter)
         const [branchCountRows] = await pool.execute(
             `SELECT COUNT(DISTINCT wi.branch_id) AS branch_count
              FROM warehouse_inventory wi
-             WHERE wi.current_stock > 0`
+             ${invWhere.clause}${invWhere.clause ? ' AND' : ' WHERE'} wi.current_stock > 0`,
+            invWhere.params
         );
         const branchCount = parseInt(branchCountRows[0].branch_count || 0, 10);
 
@@ -314,6 +395,10 @@ const getSummary = async (req, res, next) => {
                 value: totalSales,
                 growth_pct: Math.round(salesGrowth * 10) / 10,
                 branch_breakdown: branchBreakdown
+            },
+            total_cogs: {
+                value: totalCogs,
+                growth_pct: Math.round(cogsGrowth * 10) / 10
             },
             total_net_profit: {
                 value: totalNetProfit,
@@ -350,10 +435,9 @@ const getSummary = async (req, res, next) => {
  */
 const getBranches = async (req, res, next) => {
     try {
-        const role = (req.user.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
-        if (isAdmin) {
+        if (canCrossBranch) {
             const [rows] = await pool.execute(
                 "SELECT id, name FROM branches WHERE is_active = true ORDER BY id"
             );
@@ -496,8 +580,7 @@ function buildPreviousPeriodRange(period, paramOffset = 0) {
  */
 const getBranchPerformance = async (req, res, next) => {
     try {
-        const role = (req.user?.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
         const requestedBranch = req.query.branch_id;
         const period = req.query.period || 'this_month';
@@ -518,8 +601,8 @@ const getBranchPerformance = async (req, res, next) => {
         const periodEnd = rawEnd || end.toISOString().slice(0, 10);
 
         // ── Determine which branches to compare ─────────────────────────
-        // For admin, if branch_id is 'all', omitted, empty, or '0', return all active branches
-        const isAllBranches = isAdmin && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
+        // For admin or authorized manager, if branch_id is 'all', omitted, empty, or '0', return all active branches
+        const isAllBranches = canCrossBranch && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
 
         let branches = [];
         if (isAllBranches) {
@@ -528,7 +611,7 @@ const getBranchPerformance = async (req, res, next) => {
             );
             branches = brRows;
         } else {
-            const bId = requestedBranch && requestedBranch !== 'all' && requestedBranch !== ''
+            const bId = (requestedBranch && requestedBranch !== 'all' && requestedBranch !== '' && canCrossBranch)
                 ? parseInt(requestedBranch, 10)
                 : (req.branchId || 1);
 
@@ -546,7 +629,7 @@ const getBranchPerformance = async (req, res, next) => {
             branches = fallbackRows;
         }
 
-        const salesStatusCond = "(LOWER(o.status) IN ('completed', 'dispatched', 'paid', 'approved', 'confirmed', 'delivered') OR o.status IS NULL)";
+        const salesStatusCond = ANALYTICS_ORDER_STATUS_OR_NULL_COND;
 
         // ── Weekly breakdown per branch (W1 – W4) ───────────────────────
         const totalMs = Math.max(end.getTime() - start.getTime(), 1000 * 60 * 60 * 24);
@@ -564,12 +647,13 @@ const getBranchPerformance = async (req, res, next) => {
             });
         }
 
-        // For each branch, get sales & profit per week
+        // For each branch, get sales, COGS & profit per week
         const branchData = [];
         for (const branch of branches) {
             const weeklyData = [];
             let branchTotalSales = 0;
             let branchTotalProfit = 0;
+            let branchTotalCogs = 0;
 
             for (const week of weeks) {
                 // 1. Order sales
@@ -578,7 +662,7 @@ const getBranchPerformance = async (req, res, next) => {
                      FROM orders o
                      LEFT JOIN warehouses w ON o.warehouse_id = w.id
                      WHERE ${salesStatusCond}
-                       AND (o.branch_id = $1 OR w.branch_id = $1)
+                       AND COALESCE(o.branch_id, w.branch_id) = $1
                        AND o.created_at BETWEEN $2 AND $3`,
                     [branch.id, week.start, week.end]
                 );
@@ -594,27 +678,22 @@ const getBranchPerformance = async (req, res, next) => {
                 );
                 weekSales += parseFloat(retailSalesRows[0]?.total || 0);
 
-                // 3. Order profit
+                // 3. Order profit & COGS (batch-accurate FIFO values)
                 const [orderProfitRows] = await pool.execute(
-                    `SELECT COALESCE(SUM(
-                        CASE 
-                            WHEN COALESCE(oi.base_price, 0) > 0 THEN (COALESCE(oi.unit_price, 0) - COALESCE(oi.base_price, 0)) * COALESCE(oi.qty, 1)
-                            WHEN COALESCE(oi.profit_margin, 0) > 0 AND oi.profit_margin < 1 THEN (COALESCE(oi.unit_price, 0) * oi.profit_margin) * COALESCE(oi.qty, 1)
-                            WHEN COALESCE(oi.profit_margin, 0) >= 1 THEN oi.profit_margin * COALESCE(oi.qty, 1)
-                            ELSE 0
-                        END
-                     ), 0) AS profit
+                    `SELECT COALESCE(SUM(${ORDER_ITEM_PROFIT_EXPR}), 0) AS profit,
+                            COALESCE(SUM(${ORDER_ITEM_COGS_EXPR}), 0) AS cogs
                      FROM order_items oi
                      JOIN orders o ON oi.order_id = o.id
                      LEFT JOIN warehouses w ON o.warehouse_id = w.id
                      WHERE ${salesStatusCond}
-                       AND (o.branch_id = $1 OR w.branch_id = $1 OR oi.branch_id = $1)
+                       AND COALESCE(o.branch_id, w.branch_id, oi.branch_id) = $1
                        AND o.created_at BETWEEN $2 AND $3`,
                     [branch.id, week.start, week.end]
                 );
                 let weekProfit = parseFloat(orderProfitRows[0]?.profit || 0);
+                let weekCogs = parseFloat(orderProfitRows[0]?.cogs || 0);
 
-                // 4. Retail profit
+                // 4. Retail profit & COGS
                 const [retailProfitRows] = await pool.execute(
                     `SELECT COALESCE(SUM(COALESCE(rs.profit_amount, 0)), 0) AS profit
                      FROM retail_sales rs
@@ -623,6 +702,16 @@ const getBranchPerformance = async (req, res, next) => {
                     [branch.id, week.start, week.end]
                 );
                 weekProfit += parseFloat(retailProfitRows[0]?.profit || 0);
+
+                const [retailCogsRows] = await pool.execute(
+                    `SELECT COALESCE(SUM(${RETAIL_ITEM_COGS_EXPR}), 0) AS cogs
+                     FROM retail_sale_items rsi
+                     JOIN retail_sales rs ON rsi.sale_id = rs.id
+                     WHERE rs.branch_id = $1
+                       AND rs.created_at BETWEEN $2 AND $3`,
+                    [branch.id, week.start, week.end]
+                );
+                weekCogs += parseFloat(retailCogsRows[0]?.cogs || 0);
 
                 // 5. Returns deduction for this week & branch
                 const [returnRows] = await pool.execute(
@@ -636,17 +725,30 @@ const getBranchPerformance = async (req, res, next) => {
                 const weekReturns = parseFloat(returnRows[0]?.total_returned || 0);
                 const weekReturnsProfit = parseFloat(returnRows[0]?.profit_returned || 0);
 
+                const [returnCogsRows] = await pool.execute(
+                    `SELECT COALESCE(SUM(${RETURN_ITEM_COGS_EXPR}), 0) AS cogs_returned
+                     FROM return_items ri
+                     JOIN returns r ON ri.return_id = r.id
+                     WHERE r.branch_id = $1
+                       AND r.created_at BETWEEN $2 AND $3`,
+                    [branch.id, week.start, week.end]
+                );
+                const weekReturnsCogs = parseFloat(returnCogsRows[0]?.cogs_returned || 0);
+
                 weekSales = Math.max(0, weekSales - weekReturns);
                 weekProfit = Math.max(0, weekProfit - weekReturnsProfit);
+                weekCogs = Math.max(0, weekCogs - weekReturnsCogs);
 
                 weeklyData.push({
                     week: week.label,
                     sales: Math.round(weekSales * 100) / 100,
+                    cogs: Math.round(weekCogs * 100) / 100,
                     profit: Math.round(weekProfit * 100) / 100
                 });
 
                 branchTotalSales += weekSales;
                 branchTotalProfit += weekProfit;
+                branchTotalCogs += weekCogs;
             }
 
             const marginPct = branchTotalSales > 0
@@ -657,6 +759,7 @@ const getBranchPerformance = async (req, res, next) => {
                 branch_id: branch.id,
                 branch_name: branch.name,
                 total_sales: Math.round(branchTotalSales * 100) / 100,
+                total_cogs: Math.round(branchTotalCogs * 100) / 100,
                 total_profit: Math.round(branchTotalProfit * 100) / 100,
                 margin_pct: marginPct,
                 weekly: weeklyData
@@ -691,8 +794,7 @@ const getBranchPerformance = async (req, res, next) => {
  */
 const getSalesPurchasesTimeline = async (req, res, next) => {
     try {
-        const role = (req.user?.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
         const requestedBranch = req.query.branch_id;
         const period = req.query.period || 'this_month';
@@ -712,7 +814,7 @@ const getSalesPurchasesTimeline = async (req, res, next) => {
         const periodEnd = rawEnd || end.toISOString().slice(0, 10);
 
         // ── Branch filter logic ──────────────────────────────────────────
-        const isAllBranches = isAdmin && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
+        const isAllBranches = canCrossBranch && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
 
         let branchFilterOrders = '';
         let branchFilterImports = '';
@@ -721,17 +823,17 @@ const getSalesPurchasesTimeline = async (req, res, next) => {
         let branchParams = [];
 
         if (!isAllBranches) {
-            const bId = requestedBranch && requestedBranch !== 'all' && requestedBranch !== ''
+            const bId = (requestedBranch && requestedBranch !== 'all' && requestedBranch !== '' && canCrossBranch)
                 ? parseInt(requestedBranch, 10)
                 : (req.branchId || 1);
             branchParams = [bId];
-            branchFilterOrders = 'AND (o.branch_id = $3 OR w.branch_id = $3)';
+            branchFilterOrders = 'AND COALESCE(o.branch_id, w.branch_id) = $3';
             branchFilterImports = 'AND il.branch_id = $3';
             branchFilterRetail = 'AND rs.branch_id = $3';
             branchFilterReturns = 'AND r.branch_id = $3';
         }
 
-        const salesStatusCond = "(LOWER(o.status) IN ('completed', 'dispatched', 'paid', 'approved', 'confirmed', 'delivered') OR o.status IS NULL)";
+        const salesStatusCond = ANALYTICS_ORDER_STATUS_OR_NULL_COND;
 
         // ── Determine interval count & labels ────────────────────────────
         const totalMs = Math.max(end.getTime() - start.getTime(), 1000 * 60 * 60 * 24);
@@ -891,8 +993,7 @@ const getSalesPurchasesTimeline = async (req, res, next) => {
  */
 const getTopProducts = async (req, res, next) => {
     try {
-        const role = (req.user?.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
         const requestedBranch = req.query.branch_id;
         const period = req.query.period || 'this_month';
@@ -910,19 +1011,18 @@ const getTopProducts = async (req, res, next) => {
         }
 
         // ── Branch isolation ────────────────────────────────────────────
-        const isAllBranches = isAdmin && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
+        const isAllBranches = canCrossBranch && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
 
         let branchId = null;
         if (!isAllBranches) {
-            branchId = requestedBranch && requestedBranch !== 'all' && requestedBranch !== ''
+            branchId = (requestedBranch && requestedBranch !== 'all' && requestedBranch !== '' && canCrossBranch)
                 ? parseInt(requestedBranch, 10)
                 : (req.branchId || 1);
         }
 
-        const salesStatusCond = "(LOWER(o.status) IN ('completed','dispatched','paid','approved','confirmed','delivered') OR o.status IS NULL)";
+        const salesStatusCond = ANALYTICS_ORDER_STATUS_OR_NULL_COND;
 
-        // ── Aggregate units sold from order_items + retail_sale_items ──
-        // We'll use UNION ALL to combine both sales channels, then group by product.
+        // ── Aggregate units sold, revenue, COGS & profit from order_items + retail_sale_items - return_items ──
         let sql, params;
 
         if (branchId) {
@@ -934,11 +1034,15 @@ const getTopProducts = async (req, res, next) => {
                     p.sku,
                     COALESCE(p.category, 'Uncategorized') AS category,
                     GREATEST(0, COALESCE(SUM(combined.qty), 0)) AS units_sold,
-                    GREATEST(0, COALESCE(SUM(combined.revenue), 0)) AS total_revenue
+                    GREATEST(0, COALESCE(SUM(combined.revenue), 0)) AS total_revenue,
+                    GREATEST(0, COALESCE(SUM(combined.cogs), 0)) AS total_cogs,
+                    GREATEST(0, COALESCE(SUM(combined.profit), 0)) AS total_profit
                 FROM (
                     SELECT oi.product_id,
                            COALESCE(oi.qty, 0) AS qty,
-                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue
+                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue,
+                           (${ORDER_ITEM_COGS_EXPR}) AS cogs,
+                           (${ORDER_ITEM_PROFIT_EXPR}) AS profit
                     FROM order_items oi
                     JOIN orders o ON oi.order_id = o.id
                     WHERE ${salesStatusCond}
@@ -949,7 +1053,9 @@ const getTopProducts = async (req, res, next) => {
 
                     SELECT rsi.product_id,
                            COALESCE(rsi.qty, 0) AS qty,
-                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue
+                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue,
+                           (${RETAIL_ITEM_COGS_EXPR}) AS cogs,
+                           COALESCE(rsi.profit_amount, 0) AS profit
                     FROM retail_sale_items rsi
                     JOIN retail_sales rs ON rsi.sale_id = rs.id
                     WHERE rs.created_at BETWEEN $1 AND $2
@@ -959,7 +1065,9 @@ const getTopProducts = async (req, res, next) => {
 
                     SELECT ri.product_id,
                            -COALESCE(ri.qty, 0) AS qty,
-                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue
+                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue,
+                           -(${RETURN_ITEM_COGS_EXPR}) AS cogs,
+                           -COALESCE(ri.profit_amount, 0) AS profit
                     FROM return_items ri
                     JOIN returns r ON ri.return_id = r.id
                     WHERE r.created_at BETWEEN $1 AND $2
@@ -982,11 +1090,15 @@ const getTopProducts = async (req, res, next) => {
                     p.sku,
                     COALESCE(p.category, 'Uncategorized') AS category,
                     GREATEST(0, COALESCE(SUM(combined.qty), 0)) AS units_sold,
-                    GREATEST(0, COALESCE(SUM(combined.revenue), 0)) AS total_revenue
+                    GREATEST(0, COALESCE(SUM(combined.revenue), 0)) AS total_revenue,
+                    GREATEST(0, COALESCE(SUM(combined.cogs), 0)) AS total_cogs,
+                    GREATEST(0, COALESCE(SUM(combined.profit), 0)) AS total_profit
                 FROM (
                     SELECT oi.product_id,
                            COALESCE(oi.qty, 0) AS qty,
-                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue
+                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue,
+                           (${ORDER_ITEM_COGS_EXPR}) AS cogs,
+                           (${ORDER_ITEM_PROFIT_EXPR}) AS profit
                     FROM order_items oi
                     JOIN orders o ON oi.order_id = o.id
                     WHERE ${salesStatusCond}
@@ -996,7 +1108,9 @@ const getTopProducts = async (req, res, next) => {
 
                     SELECT rsi.product_id,
                            COALESCE(rsi.qty, 0) AS qty,
-                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue
+                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue,
+                           (${RETAIL_ITEM_COGS_EXPR}) AS cogs,
+                           COALESCE(rsi.profit_amount, 0) AS profit
                     FROM retail_sale_items rsi
                     JOIN retail_sales rs ON rsi.sale_id = rs.id
                     WHERE rs.created_at BETWEEN $1 AND $2
@@ -1005,7 +1119,9 @@ const getTopProducts = async (req, res, next) => {
 
                     SELECT ri.product_id,
                            -COALESCE(ri.qty, 0) AS qty,
-                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue
+                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue,
+                           -(${RETURN_ITEM_COGS_EXPR}) AS cogs,
+                           -COALESCE(ri.profit_amount, 0) AS profit
                     FROM return_items ri
                     JOIN returns r ON ri.return_id = r.id
                     WHERE r.created_at BETWEEN $1 AND $2
@@ -1025,16 +1141,24 @@ const getTopProducts = async (req, res, next) => {
         // Find the max units_sold for relative bar widths in the UI
         const maxUnits = rows.length > 0 ? Math.max(...rows.map(r => parseInt(r.units_sold) || 1)) : 1;
 
-        const products = rows.map((r, idx) => ({
-            rank: idx + 1,
-            product_id: r.product_id,
-            product_name: r.product_name,
-            sku: r.sku || '—',
-            category: r.category,
-            units_sold: parseInt(r.units_sold) || 0,
-            total_revenue: Math.round(parseFloat(r.total_revenue || 0) * 100) / 100,
-            bar_pct: Math.round((parseInt(r.units_sold) || 0) / maxUnits * 100)
-        }));
+        const products = rows.map((r, idx) => {
+            const rev = Math.round(parseFloat(r.total_revenue || 0) * 100) / 100;
+            const cogs = Math.round(parseFloat(r.total_cogs || 0) * 100) / 100;
+            const profit = Math.round(parseFloat(r.total_profit || 0) * 100) / 100;
+            return {
+                rank: idx + 1,
+                product_id: r.product_id,
+                product_name: r.product_name,
+                sku: r.sku || '—',
+                category: r.category,
+                units_sold: parseInt(r.units_sold) || 0,
+                total_revenue: rev,
+                total_cogs: cogs,
+                total_profit: profit,
+                margin_pct: rev > 0 ? Math.round((profit / rev) * 1000) / 10 : 0,
+                bar_pct: Math.round((parseInt(r.units_sold) || 0) / maxUnits * 100)
+            };
+        });
 
         // Grand total for the section header
         const totalRevenue = products.reduce((s, p) => s + p.total_revenue, 0);
@@ -1064,8 +1188,7 @@ const getTopProducts = async (req, res, next) => {
  */
 const getCategoryDistribution = async (req, res, next) => {
     try {
-        const role = (req.user?.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
         const requestedBranch = req.query.branch_id;
         const period = req.query.period || 'this_month';
@@ -1081,16 +1204,16 @@ const getCategoryDistribution = async (req, res, next) => {
             startISO = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate()).toISOString();
         }
 
-        const isAllBranches = isAdmin && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
+        const isAllBranches = canCrossBranch && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
 
         let branchId = null;
         if (!isAllBranches) {
-            branchId = requestedBranch && requestedBranch !== 'all' && requestedBranch !== ''
+            branchId = (requestedBranch && requestedBranch !== 'all' && requestedBranch !== '' && canCrossBranch)
                 ? parseInt(requestedBranch, 10)
                 : (req.branchId || 1);
         }
 
-        const salesStatusCond = "(LOWER(o.status) IN ('completed','dispatched','paid','approved','confirmed','delivered') OR o.status IS NULL)";
+        const salesStatusCond = ANALYTICS_ORDER_STATUS_OR_NULL_COND;
 
         let sql, params;
 
@@ -1099,11 +1222,15 @@ const getCategoryDistribution = async (req, res, next) => {
                 SELECT
                     COALESCE(p.category, 'Uncategorized') AS category,
                     GREATEST(0, COALESCE(SUM(combined.revenue), 0)) AS total_revenue,
-                    GREATEST(0, COALESCE(SUM(combined.qty), 0)) AS total_units
+                    GREATEST(0, COALESCE(SUM(combined.qty), 0)) AS total_units,
+                    GREATEST(0, COALESCE(SUM(combined.cogs), 0)) AS total_cogs,
+                    GREATEST(0, COALESCE(SUM(combined.profit), 0)) AS total_profit
                 FROM (
                     SELECT oi.product_id,
                            COALESCE(oi.qty, 0) AS qty,
-                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue
+                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue,
+                           (${ORDER_ITEM_COGS_EXPR}) AS cogs,
+                           (${ORDER_ITEM_PROFIT_EXPR}) AS profit
                     FROM order_items oi
                     JOIN orders o ON oi.order_id = o.id
                     WHERE ${salesStatusCond}
@@ -1114,7 +1241,9 @@ const getCategoryDistribution = async (req, res, next) => {
 
                     SELECT rsi.product_id,
                            COALESCE(rsi.qty, 0) AS qty,
-                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue
+                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue,
+                           (${RETAIL_ITEM_COGS_EXPR}) AS cogs,
+                           COALESCE(rsi.profit_amount, 0) AS profit
                     FROM retail_sale_items rsi
                     JOIN retail_sales rs ON rsi.sale_id = rs.id
                     WHERE rs.created_at BETWEEN $1 AND $2
@@ -1124,7 +1253,9 @@ const getCategoryDistribution = async (req, res, next) => {
 
                     SELECT ri.product_id,
                            -COALESCE(ri.qty, 0) AS qty,
-                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue
+                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue,
+                           -(${RETURN_ITEM_COGS_EXPR}) AS cogs,
+                           -COALESCE(ri.profit_amount, 0) AS profit
                     FROM return_items ri
                     JOIN returns r ON ri.return_id = r.id
                     WHERE r.created_at BETWEEN $1 AND $2
@@ -1142,11 +1273,15 @@ const getCategoryDistribution = async (req, res, next) => {
                 SELECT
                     COALESCE(p.category, 'Uncategorized') AS category,
                     GREATEST(0, COALESCE(SUM(combined.revenue), 0)) AS total_revenue,
-                    GREATEST(0, COALESCE(SUM(combined.qty), 0)) AS total_units
+                    GREATEST(0, COALESCE(SUM(combined.qty), 0)) AS total_units,
+                    GREATEST(0, COALESCE(SUM(combined.cogs), 0)) AS total_cogs,
+                    GREATEST(0, COALESCE(SUM(combined.profit), 0)) AS total_profit
                 FROM (
                     SELECT oi.product_id,
                            COALESCE(oi.qty, 0) AS qty,
-                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue
+                           COALESCE(oi.subtotal, oi.unit_price * oi.qty, 0) AS revenue,
+                           (${ORDER_ITEM_COGS_EXPR}) AS cogs,
+                           (${ORDER_ITEM_PROFIT_EXPR}) AS profit
                     FROM order_items oi
                     JOIN orders o ON oi.order_id = o.id
                     WHERE ${salesStatusCond}
@@ -1156,7 +1291,9 @@ const getCategoryDistribution = async (req, res, next) => {
 
                     SELECT rsi.product_id,
                            COALESCE(rsi.qty, 0) AS qty,
-                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue
+                           COALESCE(rsi.selling_price * rsi.qty, 0) AS revenue,
+                           (${RETAIL_ITEM_COGS_EXPR}) AS cogs,
+                           COALESCE(rsi.profit_amount, 0) AS profit
                     FROM retail_sale_items rsi
                     JOIN retail_sales rs ON rsi.sale_id = rs.id
                     WHERE rs.created_at BETWEEN $1 AND $2
@@ -1165,7 +1302,9 @@ const getCategoryDistribution = async (req, res, next) => {
 
                     SELECT ri.product_id,
                            -COALESCE(ri.qty, 0) AS qty,
-                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue
+                           -COALESCE(ri.total, ri.unit_price * ri.qty, 0) AS revenue,
+                           -(${RETURN_ITEM_COGS_EXPR}) AS cogs,
+                           -COALESCE(ri.profit_amount, 0) AS profit
                     FROM return_items ri
                     JOIN returns r ON ri.return_id = r.id
                     WHERE r.created_at BETWEEN $1 AND $2
@@ -1185,9 +1324,14 @@ const getCategoryDistribution = async (req, res, next) => {
 
         const categories = rows.map(r => {
             const rev = Math.round(parseFloat(r.total_revenue || 0) * 100) / 100;
+            const cogs = Math.round(parseFloat(r.total_cogs || 0) * 100) / 100;
+            const profit = Math.round(parseFloat(r.total_profit || 0) * 100) / 100;
             return {
                 category: r.category,
                 total_revenue: rev,
+                total_cogs: cogs,
+                total_profit: profit,
+                margin_pct: rev > 0 ? Math.round((profit / rev) * 1000) / 10 : 0,
                 total_units: parseInt(r.total_units) || 0,
                 share_pct: grandTotal > 0 ? Math.round(rev / grandTotal * 1000) / 10 : 0
             };
@@ -1222,18 +1366,17 @@ const getCategoryDistribution = async (req, res, next) => {
  */
 const getCriticalAlerts = async (req, res, next) => {
     try {
-        const role = (req.user?.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
         const requestedBranch = req.query.branch_id;
         const period = req.query.period || 'this_month';
 
         // ── Branch isolation ────────────────────────────────────────────
-        const isAllBranches = isAdmin && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
+        const isAllBranches = canCrossBranch && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
 
         let branchId = null;
         if (!isAllBranches) {
-            branchId = requestedBranch && requestedBranch !== 'all' && requestedBranch !== ''
+            branchId = (requestedBranch && requestedBranch !== 'all' && requestedBranch !== '' && canCrossBranch)
                 ? parseInt(requestedBranch, 10)
                 : (req.branchId || 1);
         }
@@ -1465,17 +1608,16 @@ const getCriticalAlerts = async (req, res, next) => {
  */
 const getSuppliersPayables = async (req, res, next) => {
     try {
-        const role = (req.user?.role || '').toUpperCase();
-        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+        const canCrossBranch = canAccessCrossBranchAnalytics(req.user);
 
         const requestedBranch = req.query.branch_id;
 
         // ── Branch isolation ────────────────────────────────────────────
-        const isAllBranches = isAdmin && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
+        const isAllBranches = canCrossBranch && (!requestedBranch || requestedBranch === 'all' || requestedBranch === '' || requestedBranch === '0');
 
         let branchId = null;
         if (!isAllBranches) {
-            branchId = requestedBranch && requestedBranch !== 'all' && requestedBranch !== ''
+            branchId = (requestedBranch && requestedBranch !== 'all' && requestedBranch !== '' && canCrossBranch)
                 ? parseInt(requestedBranch, 10)
                 : (req.branchId || 1);
         }
@@ -1626,6 +1768,7 @@ const getSuppliersPayables = async (req, res, next) => {
             total_unsettled_debt: Math.round(totalUnsettledDebt * 100) / 100,
             total_suppliers_count: suppliersList.length,
             avg_settlement_cycle_days: avgSettlementCycle,
+            suppliers: suppliersList,
             suppliers_list: suppliersList
         });
     } catch (err) {
@@ -1646,6 +1789,8 @@ const getSuppliersPayables = async (req, res, next) => {
  */
 const processSupplierPayment = async (req, res, next) => {
     try {
+        const role = (req.user?.role || '').toUpperCase();
+        const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
         const { supplier_id, branch_id, amount, payment_method, notes } = req.body;
 
         // Validation
@@ -1653,7 +1798,7 @@ const processSupplierPayment = async (req, res, next) => {
             return res.status(400).json({ error: 'supplier_id and a positive amount are required' });
         }
 
-        const effectiveBranch = branch_id || req.branchId || 1;
+        const effectiveBranch = isAdmin ? (branch_id || req.branchId || 1) : (req.branchId || 1);
         const method = payment_method || 'cash';
         const refNo = 'PAY-' + Date.now().toString(36).toUpperCase();
 

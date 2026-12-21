@@ -111,6 +111,34 @@ exports.updateStaff = async (req, res) => {
         if (role && !allowedRoles.includes(role)) {
             return res.status(400).json({ success: false, error: 'Invalid job role provided.' });
         }
+
+        // Prevent admin from accidentally locking themselves out of staff/permissions management
+        const callerId = req.user?.userId || req.user?.id;
+        const isSelfUpdate = callerId !== undefined && callerId !== null && String(staffId) === String(callerId);
+        if (isSelfUpdate && req.body.confirm_self_lockout !== true) {
+            const targetRoleUpper = role ? String(role).toUpperCase() : null;
+            if (targetRoleUpper && targetRoleUpper !== 'ADMIN' && targetRoleUpper !== 'SUPER ADMIN') {
+                return res.status(400).json({
+                    success: false,
+                    requires_override: true,
+                    error: 'Cannot demote your own admin account without explicit confirmation (confirm_self_lockout: true).'
+                });
+            }
+            if (status && status !== 'active') {
+                return res.status(400).json({
+                    success: false,
+                    requires_override: true,
+                    error: 'Cannot deactivate your own admin account without explicit confirmation (confirm_self_lockout: true).'
+                });
+            }
+            if (Array.isArray(permissions) && !permissions.includes('can_manage_staff')) {
+                return res.status(400).json({
+                    success: false,
+                    requires_override: true,
+                    error: 'Cannot remove can_manage_staff from your own account without explicit confirmation (confirm_self_lockout: true).'
+                });
+            }
+        }
         
         await conn.beginTransaction();
 

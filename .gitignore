@@ -10,6 +10,8 @@
 # Node
 node_modules/
 npm-debug.log*
+.app.pid
+app.log
 
 # Uploads & temp files
 public/uploads/
@@ -19,9 +21,16 @@ tmp/
 .DS_Store
 Thumbs.db
 
-
-
-
-public/js/amiri_font.js
-
 database_backup.sql
+
+# QA / test tooling
+.env.test
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+.stryker-tmp/
+reports/
+.agentic-qe/
+.claude/
+uploads/

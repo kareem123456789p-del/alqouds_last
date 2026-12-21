@@ -412,7 +412,7 @@ body {
     margin-bottom: 0.75rem;
 }
 
-.wh-capacity-label {
+.wh-stock-label {
     font-size: 0.65rem;
     text-transform: uppercase;
     letter-spacing: 0.5px;
@@ -421,22 +421,7 @@ body {
     margin-bottom: 0.3rem;
 }
 
-.capacity-bar-bg {
-    background: var(--gray-200);
-    border-radius: 4px;
-    height: 5px;
-    overflow: hidden;
-    margin-bottom: 0.3rem;
-}
-
-.capacity-bar-fill {
-    height: 100%;
-    border-radius: 4px;
-    background: var(--orange-500);
-    transition: width 0.4s ease;
-}
-
-.capacity-pct {
+.wh-stock-summary {
     font-size: 0.72rem;
     color: var(--orange-600);
     font-weight: 700;

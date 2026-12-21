@@ -8,13 +8,18 @@
     <!-- Export Libraries & Fonts -->
     <!-- Auth Guard -->
     <script src="js/authGuard.js"></script>
+    <script src="js/i18n.js"></script>
     <script src="./js/arabic_pdf_helpers.js"></script>
+    <script src="./js/cairo_font.js"></script>
+    <script src="./js/amiri_font.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <!-- Export Libraries -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.28/jspdf.plugin.autotable.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/choices.js/public/assets/styles/choices.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/choices.js/public/assets/scripts/choices.min.js"></script>
 
     <link rel="stylesheet" href="css/layout.css">
     <link rel="stylesheet" href="css/orders.css">
@@ -142,7 +147,7 @@
         <!-- TOP NAVBAR -->
         <header class="new-global-header" style="display: flex; justify-content: space-between; align-items: center; background: linear-gradient(135deg, #1e3a8a 0%, #3b82f6 100%); color: white; padding: 15px 32px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); width: 100%; box-sizing: border-box;">
             <div style="display: flex; align-items: center; gap: 15px;">
-                <h2 style="margin: 0; font-size: 1.5rem; font-weight: 800; color: white;">مركز القدس 2</h2>
+                <h2 id="header-branch-title" style="margin: 0; font-size: 1.5rem; font-weight: 800; color: white;">مركز القدس</h2>
             </div>
             <a href="index.html" style="background: white; color: #1e3a8a; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: bold; display: flex; align-items: center; gap: 10px; transition: 0.3s; cursor: pointer;">
                 <i class="fa-solid fa-house"></i> العودة للوحة التحكم

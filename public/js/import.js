@@ -408,7 +408,7 @@ function handleImportSubmit(e) {
     const warehouseSelect = document.getElementById('imp-warehouse').options[document.getElementById('imp-warehouse').selectedIndex];
     let factor = 1;
     if (unitSelect && unitSelect.value === 'BULK') {
-        factor = parseInt(selectedOption.dataset.conversion_factor) || 1;
+        factor = parseInt(selectedOption.dataset.conversionFactor) || 1;
     }
     
     const submittedQty = parseInt(document.getElementById('imp-qty').value) || 0;
@@ -601,7 +601,8 @@ async function submitImportReturn() {
 
         if (!res.ok) throw new Error(data.error || 'Failed to process return');
 
-        showToast(`Return processed successfully! Supplier credited $${Number(data.credit_amount).toFixed(2)}`, 'success');
+        const credited = Number(data.refund_amount ?? data.credit_amount ?? 0).toFixed(2);
+        showToast(`Return processed successfully! Supplier credited $${credited}`, 'success');
         closeImportReturnModal();
 
         // Refresh logs and stock

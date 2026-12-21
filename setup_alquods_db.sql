@@ -45,7 +45,6 @@ CREATE TABLE warehouses (
     id         INT          NOT NULL AUTO_INCREMENT,
     name       VARCHAR(100) NOT NULL,
     location   VARCHAR(255)          DEFAULT NULL,
-    capacity   INT          NOT NULL DEFAULT 10000,
     created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;

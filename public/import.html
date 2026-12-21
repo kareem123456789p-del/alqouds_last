@@ -7,7 +7,9 @@
     <title>عمليات الوارد | مركز القدس</title>
     <!-- Auth Guard -->
     <script src="js/authGuard.js"></script>
+    <script src="js/i18n.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/choices.js/public/assets/styles/choices.min.css">
     <link rel="stylesheet" href="css/import.css">
 </head>
 
@@ -170,10 +172,10 @@
                                         <input type="number" id="imp-qty" required min="1" placeholder="0">
                                     </div>
                                     <div class="form-group">
-                                        <label style="display:flex; align-items:center; gap:6px;">سعر الوحدة (ج.م) <span title="سيتم تحديث السعر الرئيسي للمنتج تلقائياً" style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;background:#3b82f6;color:white;border-radius:50%;font-size:0.65rem;cursor:help;font-weight:700;">?</span></label>
+                                        <label style="display:flex; align-items:center; gap:6px;">سعر الوحدة (ج.م) <span title="يُحسب هذا السعر لهذه الدفعة فقط (FIFO) دون تعديل تكلفة المخزون السابق" style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;background:#3b82f6;color:white;border-radius:50%;font-size:0.65rem;cursor:help;font-weight:700;">?</span></label>
                                         <input type="number" id="imp-price" required min="0.01" step="0.01"
                                             placeholder="0.00">
-                                        <div style="font-size:0.75rem; color:#3b82f6; margin-top:4px; display:flex; align-items:center; gap:4px;"><i class="fa-solid fa-rotate" style="font-size:0.7rem;"></i> سيتم تحديث السعر الرئيسي للمنتج تلقائياً</div>
+                                        <div style="font-size:0.75rem; color:#3b82f6; margin-top:4px; display:flex; align-items:center; gap:4px;"><i class="fa-solid fa-layer-group" style="font-size:0.7rem;"></i> يتم تسجيل السعر لهذه الشحنة فقط (FIFO)</div>
                                     </div>
                                     <div class="form-group">
                                         <label>رقم التشغيلة</label>
@@ -374,6 +376,7 @@
         </div>
     </div>
 
+    <script src="https://cdn.jsdelivr.net/npm/choices.js/public/assets/scripts/choices.min.js"></script>
     <script src="js/uom_utils.js"></script>
     <script src="js/import.js"></script>
 </body>

@@ -1,4 +1,5 @@
 const pool = require('../db');
+const { roundCurrency, restoreFifoAllocations } = require('../utils/fifoInventory');
 
 // Helper: Arabic month names
 const ARABIC_MONTHS = [
@@ -530,9 +531,13 @@ exports.processReturn = async (req, res, next) => {
 
         // ── Case A: WHOLESALE ORDER RETURN ─────────────────────────────
         if (order) {
-            // Fetch current order items
+            if (order.status === 'Pending' || order.status === 'Cancelled') {
+                throw new Error('لا يمكن إرجاع طلب قيد الانتظار أو ملغي قبل صرفه من المخزن');
+            }
+
+            // Lock and fetch current order items
             const [orderItems] = await connection.execute(
-                'SELECT * FROM order_items WHERE order_id = $1',
+                'SELECT * FROM order_items WHERE order_id = $1 FOR UPDATE',
                 [order.id]
             );
 
@@ -569,54 +574,32 @@ exports.processReturn = async (req, res, next) => {
                 }
 
                 const unitPrice = parseFloat(matchedItem.unit_price) || 0;
-                const costPrice = parseFloat(matchedItem.base_price) || 0;
-                const itemRefund = returnQty * unitPrice;
-                const itemProfit = (unitPrice - costPrice) * returnQty;
-
-                totalRefundAmount += itemRefund;
-                totalRefundProfit += itemProfit;
-
-                // Inventory restock: return quantity back to warehouse
                 const targetWarehouseId = matchedItem.warehouse_id || order.warehouse_id;
                 const targetBatchId = reqItem.batch_id || matchedItem.inventory_id;
 
-                if (targetWarehouseId) {
-                    if (targetBatchId) {
-                        // Restock exact batch if it exists
-                        const [batchCheck] = await connection.execute(
-                            'SELECT id FROM warehouse_inventory WHERE id = $1',
-                            [targetBatchId]
-                        );
-                        if (batchCheck.length > 0) {
-                            await connection.execute(
-                                'UPDATE warehouse_inventory SET current_stock = current_stock + $1 WHERE id = $2',
-                                [returnQty, targetBatchId]
-                            );
-                        } else {
-                            await connection.execute(
-                                'INSERT INTO warehouse_inventory (product_id, warehouse_id, branch_id, current_stock) VALUES ($1, $2, $3, $4)',
-                                [matchedItem.product_id, targetWarehouseId, finalBranchId, returnQty]
-                            );
-                        }
-                    } else {
-                        // Find recent inventory entry or create restocked row
-                        const [invRows] = await connection.execute(
-                            'SELECT id FROM warehouse_inventory WHERE product_id = $1 AND warehouse_id = $2 AND branch_id = $3 ORDER BY id DESC LIMIT 1',
-                            [matchedItem.product_id, targetWarehouseId, finalBranchId]
-                        );
-                        if (invRows.length > 0) {
-                            await connection.execute(
-                                'UPDATE warehouse_inventory SET current_stock = current_stock + $1 WHERE id = $2',
-                                [returnQty, invRows[0].id]
-                            );
-                        } else {
-                            await connection.execute(
-                                'INSERT INTO warehouse_inventory (product_id, warehouse_id, branch_id, current_stock) VALUES ($1, $2, $3, $4)',
-                                [matchedItem.product_id, targetWarehouseId, finalBranchId, returnQty]
-                            );
-                        }
-                    }
-                }
+                const restoreRes = await restoreFifoAllocations(connection, {
+                    sourceType: 'order',
+                    sourceId: order.id,
+                    sourceItemId: matchedItem.id,
+                    branchId: finalBranchId,
+                    fallbackWarehouseId: targetWarehouseId,
+                    productId: matchedItem.product_id,
+                    returnQty,
+                    fallbackUnitCost: parseFloat(matchedItem.base_price) || 0,
+                    preferredBatchId: targetBatchId || null
+                });
+
+                const returnedCostTotal = restoreRes.restoredCostTotal;
+                const costPrice = restoreRes.weightedRestoredUnitCost;
+                const itemRefund = roundCurrency(returnQty * unitPrice);
+                const origWasZeroCost = (parseFloat(matchedItem.base_price) || 0) <= 0
+                    && (parseFloat(matchedItem.cost_total) || 0) <= 0
+                    && (parseFloat(matchedItem.profit_amount) || 0) === 0
+                    && (parseFloat(matchedItem.profit_margin) || 0) === 0;
+                const itemProfit = origWasZeroCost ? 0 : roundCurrency(itemRefund - returnedCostTotal);
+
+                totalRefundAmount = roundCurrency(totalRefundAmount + itemRefund);
+                totalRefundProfit = roundCurrency(totalRefundProfit + itemProfit);
 
                 // Global products stock increment
                 await connection.execute(
@@ -624,7 +607,8 @@ exports.processReturn = async (req, res, next) => {
                     [returnQty, matchedItem.product_id]
                 );
 
-                // Update order_items returned_qty
+                // Update order_items returned_qty (and keep local copy updated in case multiple lines reference same item)
+                matchedItem.returned_qty = alreadyReturned + returnQty;
                 await connection.execute(
                     'UPDATE order_items SET returned_qty = COALESCE(returned_qty, 0) + $1, return_reason = $2 WHERE id = $3',
                     [returnQty, return_reason || 'مرتجع POS', matchedItem.id]
@@ -634,10 +618,11 @@ exports.processReturn = async (req, res, next) => {
                     order_item_id: matchedItem.id,
                     retail_sale_item_id: null,
                     product_id: matchedItem.product_id,
-                    batch_id: targetBatchId || null,
+                    batch_id: restoreRes.primaryBatchId || targetBatchId || null,
                     qty: returnQty,
                     unit_price: unitPrice,
                     cost_price: costPrice,
+                    cost_total: returnedCostTotal,
                     total: itemRefund,
                     profit_amount: itemProfit,
                     branch_id: finalBranchId
@@ -650,7 +635,9 @@ exports.processReturn = async (req, res, next) => {
 
             // Generate unique return voucher code
             const [[{ maxRetCode }]] = await connection.execute(
-                `SELECT MAX(id) AS "maxRetCode" FROM returns`
+                `SELECT COALESCE(MAX(CAST(SPLIT_PART(return_number, '-', 3) AS INTEGER)), 1000) AS "maxRetCode"
+                 FROM returns
+                 WHERE return_number ~ '^RET-[0-9]{4}-[0-9]+$'`
             );
             const nextRetNum = (maxRetCode || 1000) + 1;
             const returnNumber = `RET-${new Date().getFullYear()}-${nextRetNum}`;
@@ -672,7 +659,7 @@ exports.processReturn = async (req, res, next) => {
                 totalRefundAmount,
                 totalRefundProfit,
                 return_reason || 'إرجاع مبيعات POS',
-                req.user?.id || null
+                req.user?.userId || req.user?.id || null
             ]);
 
             const returnId = retRes.insertId || (retRes[0] && retRes[0].id);
@@ -682,9 +669,9 @@ exports.processReturn = async (req, res, next) => {
                 await connection.execute(`
                     INSERT INTO return_items (
                         return_id, order_item_id, retail_sale_item_id, product_id,
-                        batch_id, qty, unit_price, cost_price, total, profit_amount,
+                        batch_id, qty, unit_price, cost_price, cost_total, total, profit_amount,
                         branch_id, created_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
                 `, [
                     returnId,
                     pItem.order_item_id,
@@ -694,6 +681,7 @@ exports.processReturn = async (req, res, next) => {
                     pItem.qty,
                     pItem.unit_price,
                     pItem.cost_price,
+                    pItem.cost_total,
                     pItem.total,
                     pItem.profit_amount,
                     pItem.branch_id
@@ -746,7 +734,7 @@ exports.processReturn = async (req, res, next) => {
         // ── Case B: RETAIL SALE RETURN ──────────────────────────────────
         if (retailSale) {
             const [saleItems] = await connection.execute(
-                'SELECT * FROM retail_sale_items WHERE sale_id = $1 AND qty > 0',
+                'SELECT * FROM retail_sale_items WHERE sale_id = $1 AND qty > 0 FOR UPDATE',
                 [retailSale.id]
             );
 
@@ -754,7 +742,7 @@ exports.processReturn = async (req, res, next) => {
                 throw new Error('لا توجد أصناف في فاتورة التجزئة المحددة');
             }
 
-            // Find warehouse for restocking
+            // Find fallback warehouse for restocking legacy rows
             const [whRows] = await connection.execute(
                 'SELECT id FROM warehouses WHERE branch_id = $1 ORDER BY id ASC LIMIT 1',
                 [finalBranchId]
@@ -787,29 +775,30 @@ exports.processReturn = async (req, res, next) => {
                 }
 
                 const unitPrice = parseFloat(matchedItem.selling_price) || 0;
-                const costPrice = parseFloat(matchedItem.cost_price) || 0;
-                const itemRefund = returnQty * unitPrice;
-                const itemProfit = (unitPrice - costPrice) * returnQty;
+                const targetWhId = matchedItem.warehouse_id || defaultWhId;
 
-                totalRefundAmount += itemRefund;
-                totalRefundProfit += itemProfit;
+                const restoreRes = await restoreFifoAllocations(connection, {
+                    sourceType: 'retail_sale',
+                    sourceId: retailSale.id,
+                    sourceItemId: matchedItem.id,
+                    branchId: finalBranchId,
+                    fallbackWarehouseId: targetWhId,
+                    productId: matchedItem.product_id,
+                    returnQty,
+                    fallbackUnitCost: parseFloat(matchedItem.cost_price) || 0,
+                    preferredBatchId: reqItem.batch_id || null
+                });
 
-                // Restock warehouse inventory
-                const [invRows] = await connection.execute(
-                    'SELECT id FROM warehouse_inventory WHERE product_id = $1 AND warehouse_id = $2 AND branch_id = $3 ORDER BY id DESC LIMIT 1',
-                    [matchedItem.product_id, defaultWhId, finalBranchId]
-                );
-                if (invRows.length > 0) {
-                    await connection.execute(
-                        'UPDATE warehouse_inventory SET current_stock = current_stock + $1 WHERE id = $2',
-                        [returnQty, invRows[0].id]
-                    );
-                } else {
-                    await connection.execute(
-                        'INSERT INTO warehouse_inventory (product_id, warehouse_id, branch_id, current_stock) VALUES ($1, $2, $3, $4)',
-                        [matchedItem.product_id, defaultWhId, finalBranchId, returnQty]
-                    );
-                }
+                const returnedCostTotal = restoreRes.restoredCostTotal;
+                const costPrice = restoreRes.weightedRestoredUnitCost;
+                const itemRefund = roundCurrency(returnQty * unitPrice);
+                const origWasZeroCost = (parseFloat(matchedItem.cost_price) || 0) <= 0
+                    && (parseFloat(matchedItem.cost_total) || 0) <= 0
+                    && (parseFloat(matchedItem.profit_amount) || 0) === 0;
+                const itemProfit = origWasZeroCost ? 0 : roundCurrency(itemRefund - returnedCostTotal);
+
+                totalRefundAmount = roundCurrency(totalRefundAmount + itemRefund);
+                totalRefundProfit = roundCurrency(totalRefundProfit + itemProfit);
 
                 // Global products stock increment
                 await connection.execute(
@@ -818,6 +807,7 @@ exports.processReturn = async (req, res, next) => {
                 );
 
                 // Update retail_sale_items returned_qty
+                matchedItem.returned_qty = alreadyReturned + returnQty;
                 await connection.execute(
                     'UPDATE retail_sale_items SET returned_qty = COALESCE(returned_qty, 0) + $1 WHERE id = $2',
                     [returnQty, matchedItem.id]
@@ -827,10 +817,11 @@ exports.processReturn = async (req, res, next) => {
                     order_item_id: null,
                     retail_sale_item_id: matchedItem.id,
                     product_id: matchedItem.product_id,
-                    batch_id: null,
+                    batch_id: restoreRes.primaryBatchId || null,
                     qty: returnQty,
                     unit_price: unitPrice,
                     cost_price: costPrice,
+                    cost_total: returnedCostTotal,
                     total: itemRefund,
                     profit_amount: itemProfit,
                     branch_id: finalBranchId
@@ -842,7 +833,9 @@ exports.processReturn = async (req, res, next) => {
             }
 
             const [[{ maxRetCode }]] = await connection.execute(
-                `SELECT MAX(id) AS "maxRetCode" FROM returns`
+                `SELECT COALESCE(MAX(CAST(SPLIT_PART(return_number, '-', 3) AS INTEGER)), 1000) AS "maxRetCode"
+                 FROM returns
+                 WHERE return_number ~ '^RET-[0-9]{4}-[0-9]+$'`
             );
             const nextRetNum = (maxRetCode || 1000) + 1;
             const returnNumber = `RET-${new Date().getFullYear()}-${nextRetNum}`;
@@ -862,7 +855,7 @@ exports.processReturn = async (req, res, next) => {
                 totalRefundAmount,
                 totalRefundProfit,
                 return_reason || 'إرجاع مبيعات تجزئة POS',
-                req.user?.id || null
+                req.user?.userId || req.user?.id || null
             ]);
 
             const returnId = retRes.insertId || (retRes[0] && retRes[0].id);
@@ -872,9 +865,9 @@ exports.processReturn = async (req, res, next) => {
                 await connection.execute(`
                     INSERT INTO return_items (
                         return_id, order_item_id, retail_sale_item_id, product_id,
-                        batch_id, qty, unit_price, cost_price, total, profit_amount,
+                        batch_id, qty, unit_price, cost_price, cost_total, total, profit_amount,
                         branch_id, created_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
                 `, [
                     returnId,
                     pItem.order_item_id,
@@ -884,6 +877,7 @@ exports.processReturn = async (req, res, next) => {
                     pItem.qty,
                     pItem.unit_price,
                     pItem.cost_price,
+                    pItem.cost_total,
                     pItem.total,
                     pItem.profit_amount,
                     pItem.branch_id

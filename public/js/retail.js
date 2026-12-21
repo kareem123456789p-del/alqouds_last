@@ -399,13 +399,15 @@ async function confirmSale() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Server error');
 
-        alert('تم تسجيل البيع بنجاح وخصم المخزون! (Sale ID: ' + data.sale_id + ')');
-        
-        // Clear cart
-        cart = [];
-        renderCart();
-        // Refresh products cache so available stock updates
-        loadProducts();
+        // Clear cart and refresh stock immediately
+        resetPosForNewSale();
+
+        // Open Thermal Receipt Preview Modal
+        if (typeof openReceiptPreviewModal === 'function') {
+            openReceiptPreviewModal(data.receipt || data);
+        } else {
+            alert('تم تسجيل البيع بنجاح وخصم المخزون! (Sale ID: ' + data.sale_id + ')');
+        }
 
     } catch (err) {
         alert("فشل البيع: " + err.message);
@@ -413,6 +415,12 @@ async function confirmSale() {
         btn.disabled = false;
         btn.innerHTML = '<i class="fa-solid fa-circle-check" style="margin-left: 8px;"></i> تأكيد البيع';
     }
+}
+
+function resetPosForNewSale() {
+    cart = [];
+    renderCart();
+    loadProducts();
 }
 
 // --- PDF GENERATION ---
@@ -423,6 +431,7 @@ function generateShiftPDF(reportData) {
     }
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF();
+    if (window.cleanJsPDFEvents) window.cleanJsPDFEvents(doc);
 
     console.log("Font Loaded:", !!window.AmiriBase64);
     if (!window.AmiriBase64) {
@@ -440,7 +449,7 @@ function generateShiftPDF(reportData) {
 
     doc.setFontSize(22);
     doc.setTextColor(15, 23, 42);
-    doc.text(window.fixArabic("\u062a\u0642\u0631\u064a\u0631 \u0623\u0631\u0628\u0627\u062d \u0645\u0628\u064a\u0639\u0627\u062a \u0627\u0644\u062c\u0645\u0647\u0648\u0631 (POS)"), doc.internal.pageSize.getWidth() / 2, 20, { align: 'center', lang: 'ar' });
+    doc.text(window.fixArabic("\u062a\u0642\u0631\u064a\u0631 \u0623\u0631\u0628\u0627\u062d \u0645\u0628\u064a\u0639\u0627\u062a \u0627\u0644\u062c\u0645\u0647\u0648\u0631 (POS)"), doc.internal.pageSize.getWidth() / 2, 20, { align: 'center' });
 
     doc.setFontSize(12);
     doc.setTextColor(100, 116, 139);
@@ -521,17 +530,17 @@ function generateShiftPDF(reportData) {
     
     doc.setFontSize(14);
     doc.setTextColor(15, 23, 42);
-    doc.text(window.fixArabic(`\u0625\u062c\u0645\u0627\u0644\u064a \u0627\u0644\u0625\u064a\u0631\u0627\u062f\u0627\u062a (Total Revenue): ${Number(reportData.total_revenue || 0).toFixed(2)} \u062f.\u0623`), 14, finalY, { lang: 'ar' });
+    doc.text(window.fixArabic(`\u0625\u062c\u0645\u0627\u0644\u064a \u0627\u0644\u0625\u064a\u0631\u0627\u062f\u0627\u062a (Total Revenue): ${Number(reportData.total_revenue || 0).toFixed(2)} \u062f.\u0623`), 14, finalY);
     
     doc.setTextColor(22, 163, 74);
-    doc.text(window.fixArabic(`\u0625\u062c\u0645\u0627\u0644\u064a \u0635\u0627\u0641\u064a \u0627\u0644\u0631\u0628\u062d (Net Profit): ${Number(reportData.total_profit || 0).toFixed(2)} \u062f.\u0623`), 14, finalY + 10, { lang: 'ar' });
+    doc.text(window.fixArabic(`\u0625\u062c\u0645\u0627\u0644\u064a \u0635\u0627\u0641\u064a \u0627\u0644\u0631\u0628\u062d (Net Profit): ${Number(reportData.total_profit || 0).toFixed(2)} \u062f.\u0623`), 14, finalY + 10);
 
     // Warning note if any items have missing cost
     const missingCount = rowFlags.filter(f => f === 'missing').length;
     if (missingCount > 0) {
         doc.setFontSize(10);
         doc.setTextColor(220, 38, 38);
-        doc.text(window.fixArabic(`\u062a\u0646\u0628\u064a\u0647: ${missingCount} \u0635\u0646\u0641 \u0628\u062f\u0648\u0646 \u062a\u0643\u0644\u0641\u0629 \u0645\u062d\u062f\u062f\u0629 \u2014 \u0627\u0644\u0631\u0628\u062d \u0627\u0644\u0641\u0639\u0644\u064a \u0623\u0639\u0644\u0649 \u0645\u0646 \u0627\u0644\u0645\u0639\u0631\u0648\u0636. \u0627\u0633\u062a\u062e\u062f\u0645 /api/retail/admin/fix-price \u0644\u062a\u062d\u062f\u064a\u062b \u0627\u0644\u062a\u0643\u0627\u0644\u064a\u0641.`), 14, finalY + 22, { lang: 'ar' });
+        doc.text(window.fixArabic(`\u062a\u0646\u0628\u064a\u0647: ${missingCount} \u0635\u0646\u0641 \u0628\u062f\u0648\u0646 \u062a\u0643\u0644\u0641\u0629 \u0645\u062d\u062f\u062f\u0629 \u2014 \u0627\u0644\u0631\u0628\u062d \u0627\u0644\u0641\u0639\u0644\u064a \u0623\u0639\u0644\u0649 \u0645\u0646 \u0627\u0644\u0645\u0639\u0631\u0648\u0636. \u0627\u0633\u062a\u062e\u062f\u0645 /api/retail/admin/fix-price \u0644\u062a\u062d\u062f\u064a\u062b \u0627\u0644\u062a\u0643\u0627\u0644\u064a\u0641.`), 14, finalY + 22);
     }
 
     doc.save(`Shift_${reportData.shift.id}_ClosureReport.pdf`);

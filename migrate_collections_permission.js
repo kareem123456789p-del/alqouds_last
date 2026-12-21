@@ -1,26 +1,15 @@
-const db = require('./db');
+/**
+ * Backwards-compatibility wrapper for Migration 007.
+ * Canonical location: migrations/007_collections_permission.js
+ */
+'use strict';
+const { up } = require('./migrations/007_collections_permission');
 
-async function migrate() {
-    console.log('Starting Collections permissions migration...');
-    try {
-        const perms = [
-            ['can_manage_collections', 'إدارة وتحصيل المديونيات (Collections Access)', 'Collections']
-        ];
-
-        for (const [key, description, category] of perms) {
-            await db.query(`
-                INSERT INTO permissions (key, description, category)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (key) DO NOTHING
-            `, [key, description, category]);
-            console.log(`  ✅ ${key}`);
-        }
-
-        console.log('\n✅ Collections permission seeded successfully.');
-    } catch (err) {
-        console.error('Error inserting permissions:', err);
-    }
-    process.exit(0);
+if (require.main === module) {
+    up().then(() => process.exit(0)).catch(err => {
+        console.error(err);
+        process.exit(1);
+    });
 }
 
-migrate();
+module.exports = up;

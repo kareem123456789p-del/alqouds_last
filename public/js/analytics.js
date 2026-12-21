@@ -197,6 +197,7 @@ function renderKPICards(data) {
                     Net margin ${p.margin_health}
                     ${p.margin_health === 'healthy' ? '(✓' + p.margin_pct + '%)' : '(' + p.margin_pct + '%)'}
                 </span>
+                ${data.total_cogs ? `<span class="highlight" style="margin-inline-start:0.5rem;">· COGS: ${formatShort(data.total_cogs.value)}</span>` : ''}
             </div>
         </div>
 
