@@ -7,6 +7,9 @@ require('dotenv').config();
 const app = express();
 const port = process.env.PORT || 3000;
 
+// Trust Railway / reverse proxy X-Forwarded-* headers for secure cookies & client IP
+app.set('trust proxy', 1);
+
 // Middleware
 app.use(cors());
 app.use(cookieParser());
@@ -19,18 +22,39 @@ app.use('/api', (req, res, next) => {
     next();
 });
 
+// ── Public Healthcheck endpoint (Railway healthcheck & monitoring) ──
+const db = require('./db');
+app.get('/api/health', async (_req, res) => {
+    try {
+        await db.query('SELECT 1');
+        res.status(200).json({
+            status: 'ok',
+            database: 'connected',
+            uptime: Math.floor(process.uptime()),
+            timestamp: new Date().toISOString()
+        });
+    } catch (err) {
+        console.error('❌ Healthcheck DB error:', err.message);
+        res.status(503).json({
+            status: 'error',
+            database: 'disconnected',
+            timestamp: new Date().toISOString()
+        });
+    }
+});
+
 // ── Auth routes (public — no cookie needed to reach login endpoint) ──
 const authRoutes = require('./routes/authRoutes');
 app.use('/api/auth', authRoutes);
 
 // ── Global Auth Guard Middleware ──
-const { requireAuth, requireAdmin, sessions } = require('./controllers/authController');
+const { requireAuth, requireAdmin, getSession } = require('./controllers/authController');
 
 app.use((req, res, next) => {
     const requestPath = req.path;
 
-    // 1. Exclude public API auth routes
-    if (requestPath.startsWith('/api/auth')) {
+    // 1. Exclude public API auth & healthcheck routes
+    if (requestPath.startsWith('/api/auth') || requestPath === '/api/health') {
         return next();
     }
 
@@ -149,16 +173,20 @@ app.use((err, req, res, next) => {
 
 
 // Root route → role-aware redirect for authenticated users, login page for guests
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     const token = req.cookies?.session_token;
-    if (token && sessions.has(token)) {
-        const session = sessions.get(token);
-        if (Date.now() <= session.expiresAt) {
-            // ADMIN & SUPER ADMIN → admin dashboard, everyone else → main operational system
-            const role = (session.role || '').toUpperCase();
-            const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
-            return res.redirect(isAdmin ? '/dashboard' : '/index.html');
+    if (token) {
+        try {
+            const session = await getSession(token);
+            if (session && Date.now() <= session.expiresAt) {
+                // ADMIN & SUPER ADMIN → admin dashboard, everyone else → main operational system
+                const role = (session.role || '').toUpperCase();
+                const isAdmin = (role === 'ADMIN' || role === 'SUPER ADMIN');
+                return res.redirect(isAdmin ? '/dashboard' : '/index.html');
+            }
+        } catch (err) {
+            console.error('Root session lookup error:', err.message);
         }
     }
     res.sendFile(path.join(__dirname, 'public', 'login.html'));

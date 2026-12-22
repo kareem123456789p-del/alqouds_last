@@ -2,12 +2,101 @@ const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const db = require('../db');
 
-// In-memory session store (sufficient for single-admin use case, now extending to users)
-const sessions = new Map();
+const isProductionCookie = () =>
+    process.env.NODE_ENV === 'production' || process.env.RAILWAY_ENVIRONMENT === 'production';
+
+// Lazy idempotent table bootstrap so fresh or unmigrated DBs work seamlessly
+let sessionsTableReady = null;
+
+function ensureSessionsTable() {
+    if (!sessionsTableReady) {
+        sessionsTableReady = (async () => {
+            await db.query(`
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    token               VARCHAR(128) PRIMARY KEY,
+                    user_id             INTEGER NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+                    registration_number VARCHAR(100) NOT NULL,
+                    name                VARCHAR(255),
+                    role                VARCHAR(100) NOT NULL DEFAULT 'EMPLOYEE',
+                    assigned_branch_id  INTEGER,
+                    active_branch_id    INTEGER,
+                    permissions         JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    created_at          TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    expires_at          TIMESTAMPTZ NOT NULL
+                )
+            `);
+            await db.query(`CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions (expires_at)`);
+            await db.query(`CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions (user_id)`);
+        })().catch((err) => {
+            sessionsTableReady = null;
+            throw err;
+        });
+    }
+    return sessionsTableReady;
+}
+
+/**
+ * Retrieve an active (non-expired) session from PostgreSQL by token.
+ * Expired sessions are deleted automatically.
+ */
+async function getSession(token) {
+    if (!token) return null;
+    await ensureSessionsTable();
+
+    const [rows] = await db.query(
+        `SELECT token, user_id, registration_number, name, role,
+                assigned_branch_id, active_branch_id, permissions,
+                created_at, expires_at
+         FROM user_sessions
+         WHERE token = $1`,
+        [token]
+    );
+
+    if (rows.length === 0) return null;
+
+    const row = rows[0];
+    const expiresAtMs = new Date(row.expires_at).getTime();
+
+    if (Date.now() > expiresAtMs) {
+        await db.query('DELETE FROM user_sessions WHERE token = $1', [token]).catch(() => {});
+        return null;
+    }
+
+    let perms = row.permissions || [];
+    if (typeof perms === 'string') {
+        try { perms = JSON.parse(perms); } catch (_e) { perms = []; }
+    }
+
+    return {
+        token: row.token,
+        userId: row.user_id,
+        registration_number: row.registration_number,
+        name: row.name,
+        role: row.role,
+        assigned_branch_id: row.assigned_branch_id,
+        active_branch_id: row.active_branch_id,
+        permissions: Array.isArray(perms) ? perms : [],
+        createdAt: new Date(row.created_at).getTime(),
+        expiresAt: expiresAtMs
+    };
+}
+
+/**
+ * Delete all persisted sessions (used by test helpers).
+ */
+async function clearAllSessions() {
+    try {
+        await ensureSessionsTable();
+        await db.query('DELETE FROM user_sessions');
+    } catch (err) {
+        // Non-fatal if DB is not yet provisioned during test teardown
+        console.error('clearAllSessions warning:', err.message);
+    }
+}
 
 /**
  * POST /api/auth/login
- * Validates credentials against db and issues a session token.
+ * Validates credentials against db and persists a session token in PostgreSQL.
  */
 const login = async (req, res) => {
     try {
@@ -19,7 +108,7 @@ const login = async (req, res) => {
 
         // Fetch user by registration_number
         const [users] = await db.query('SELECT * FROM staff WHERE registration_number = $1', [registration_number]);
-        
+
         if (users.length === 0) {
             return res.status(401).json({ success: false, error: 'Invalid credentials. Please check your registration number and password.' });
         }
@@ -31,7 +120,7 @@ const login = async (req, res) => {
         }
 
         if (!user.password_hash) {
-             return res.status(401).json({ success: false, error: 'User does not have a password set.' });
+            return res.status(401).json({ success: false, error: 'User does not have a password set.' });
         }
 
         // Validate password using bcrypt
@@ -47,33 +136,45 @@ const login = async (req, res) => {
         // Generate session token
         const token = crypto.randomBytes(32).toString('hex');
         const maxAge = remember ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000; // 7 days or 1 day
+        const expiresAt = new Date(Date.now() + maxAge);
+        const displayName = user.staff_name || user.emp_name || user.full_name || user.name || user.username || user.display_name || null;
+        const userRole = user.role || 'EMPLOYEE';
 
         console.log(`[LOGIN DEBUG] User: ${user.name} (${user.registration_number}), Assigned Branch ID: ${user.branch_id}`);
 
-        sessions.set(token, {
-            userId: user.id,
-            registration_number: user.registration_number,
-            name: user.staff_name || user.emp_name || user.full_name || user.name || user.username || user.display_name, // adding name for debug logs later
-            role: user.role || 'EMPLOYEE',
-            assigned_branch_id: user.branch_id,
-            active_branch_id: user.branch_id,
-            permissions: permissions,
-            createdAt: Date.now(),
-            expiresAt: Date.now() + maxAge
-        });
+        await ensureSessionsTable();
+        await db.query(
+            `INSERT INTO user_sessions
+                (token, user_id, registration_number, name, role, assigned_branch_id, active_branch_id, permissions, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`,
+            [
+                token,
+                user.id,
+                user.registration_number,
+                displayName,
+                userRole,
+                user.branch_id,
+                user.branch_id,
+                JSON.stringify(permissions),
+                expiresAt
+            ]
+        );
+
+        // Opportunistic non-blocking cleanup of expired sessions
+        db.query('DELETE FROM user_sessions WHERE expires_at <= CURRENT_TIMESTAMP').catch(() => {});
 
         // Set HTTP-only cookie
         res.cookie('session_token', token, {
             httpOnly: true,
-            secure: process.env.NODE_ENV === 'production' || process.env.RAILWAY_ENVIRONMENT === 'production',
+            secure: isProductionCookie(),
             sameSite: 'lax',
             maxAge: maxAge,
             path: '/'
         });
 
         // Role-based redirect: ADMIN → admin dashboard, all others → main operational system
-        const userRole = user.role || 'EMPLOYEE';
-        const isAdmin = (userRole === 'ADMIN' || userRole === 'Admin' || userRole === 'Super Admin');
+        const upperRole = userRole.toUpperCase();
+        const isAdmin = (upperRole === 'ADMIN' || upperRole === 'SUPER ADMIN');
         const redirectUrl = isAdmin ? '/dashboard' : '/index.html';
 
         res.json({
@@ -91,116 +192,128 @@ const login = async (req, res) => {
 
 /**
  * GET /api/auth/check
- * Validates the current session token.
+ * Validates the current session token against PostgreSQL.
  * Always fetches LIVE permissions and role from the database
  * so that admin changes take effect without requiring re-login.
  */
 const checkSession = async (req, res) => {
-    const token = req.cookies?.session_token;
-
-    if (!token || !sessions.has(token)) {
-        return res.status(401).json({ authenticated: false });
-    }
-
-    const session = sessions.get(token);
-    if (Date.now() > session.expiresAt) {
-        sessions.delete(token);
-        return res.status(401).json({ authenticated: false });
-    }
-
-    // Fetch LIVE permissions from DB (not stale session cache)
     try {
-        const [permsResult] = await db.query('SELECT permission_key FROM staff_permissions WHERE staff_id = $1', [session.userId]);
-        session.permissions = permsResult.map(p => p.permission_key);
-    } catch (e) {
-        console.error('Error fetching live permissions in checkSession', e);
-    }
+        const token = req.cookies?.session_token;
+        const session = await getSession(token);
 
-    // Fetch LIVE role from DB (in case admin changed it)
-    try {
-        const [staffRows] = await db.query('SELECT role FROM staff WHERE id = $1', [session.userId]);
-        if (staffRows.length > 0) {
-            session.role = staffRows[0].role;
+        if (!session) {
+            return res.status(401).json({ authenticated: false });
         }
-    } catch (e) {
-        console.error('Error fetching live role in checkSession', e);
-    }
 
-    // Fetch branch names
-    let assigned_branch_name = 'Unknown';
-    let active_branch_name = 'Unknown';
-    try {
-        const [branches] = await db.query('SELECT id, name FROM branches WHERE id IN ($1, $2)', [session.assigned_branch_id, session.active_branch_id]);
-        for (const b of branches) {
-            if (b.id === session.assigned_branch_id) assigned_branch_name = b.name;
-            if (b.id === session.active_branch_id) active_branch_name = b.name;
+        // Fetch LIVE permissions from DB (not stale session cache)
+        try {
+            const [permsResult] = await db.query('SELECT permission_key FROM staff_permissions WHERE staff_id = $1', [session.userId]);
+            session.permissions = permsResult.map(p => p.permission_key);
+        } catch (e) {
+            console.error('Error fetching live permissions in checkSession', e);
         }
-    } catch (e) { console.error('Error fetching branch names in checkSession', e); }
 
-    console.log(`[CHECK SESSION] User ${session.userId} (${session.name}) — role: ${session.role}, perms: ${JSON.stringify(session.permissions)}`);
+        // Fetch LIVE role from DB (in case admin changed it)
+        try {
+            const [staffRows] = await db.query('SELECT role FROM staff WHERE id = $1', [session.userId]);
+            if (staffRows.length > 0) {
+                session.role = staffRows[0].role;
+            }
+        } catch (e) {
+            console.error('Error fetching live role in checkSession', e);
+        }
 
-    res.json({ 
-        authenticated: true, 
-        userId: session.userId,
-        registration_number: session.registration_number,
-        name: session.name,
-        role: session.role,
-        assigned_branch_id: session.assigned_branch_id,
-        active_branch_id: session.active_branch_id,
-        assigned_branch_name,
-        active_branch_name,
-        permissions: session.permissions || []
-    });
+        // Sync live role & permissions back to persisted session row
+        await db.query(
+            'UPDATE user_sessions SET permissions = $1::jsonb, role = $2 WHERE token = $3',
+            [JSON.stringify(session.permissions || []), session.role, token]
+        ).catch((e) => console.error('Error syncing session row in checkSession', e));
+
+        // Fetch branch names
+        let assigned_branch_name = 'Unknown';
+        let active_branch_name = 'Unknown';
+        try {
+            const [branches] = await db.query('SELECT id, name FROM branches WHERE id IN ($1, $2)', [session.assigned_branch_id, session.active_branch_id]);
+            for (const b of branches) {
+                if (b.id === session.assigned_branch_id) assigned_branch_name = b.name;
+                if (b.id === session.active_branch_id) active_branch_name = b.name;
+            }
+        } catch (e) { console.error('Error fetching branch names in checkSession', e); }
+
+        console.log(`[CHECK SESSION] User ${session.userId} (${session.name}) — role: ${session.role}, perms: ${JSON.stringify(session.permissions)}`);
+
+        res.json({
+            authenticated: true,
+            userId: session.userId,
+            registration_number: session.registration_number,
+            name: session.name,
+            role: session.role,
+            assigned_branch_id: session.assigned_branch_id,
+            active_branch_id: session.active_branch_id,
+            assigned_branch_name,
+            active_branch_name,
+            permissions: session.permissions || []
+        });
+    } catch (err) {
+        console.error('checkSession error:', err);
+        res.status(500).json({ authenticated: false, error: 'Internal server error.' });
+    }
 };
 
 /**
  * POST /api/auth/logout
- * Destroys the session and clears the cookie.
+ * Destroys the session in PostgreSQL and clears the cookie.
  */
-const logout = (req, res) => {
-    const token = req.cookies?.session_token;
-    if (token) {
-        sessions.delete(token);
+const logout = async (req, res) => {
+    try {
+        const token = req.cookies?.session_token;
+        if (token) {
+            await ensureSessionsTable();
+            await db.query('DELETE FROM user_sessions WHERE token = $1', [token]);
+        }
+        res.clearCookie('session_token', {
+            httpOnly: true,
+            secure: isProductionCookie(),
+            sameSite: 'lax',
+            path: '/'
+        });
+        res.json({ success: true, message: 'Logged out successfully.' });
+    } catch (err) {
+        console.error('Logout error:', err);
+        res.status(500).json({ success: false, error: 'Internal server error.' });
     }
-    res.clearCookie('session_token', { path: '/' });
-    res.json({ success: true, message: 'Logged out successfully.' });
 };
 
 /**
  * Middleware: requireAuth
  * Protects routes — redirects to login.html if not authenticated.
  */
-const requireAuth = (req, res, next) => {
-    const token = req.cookies?.session_token;
-    const isApiRequest = req.path.startsWith('/api/') || req.originalUrl.startsWith('/api/');
+const requireAuth = async (req, res, next) => {
+    try {
+        const token = req.cookies?.session_token;
+        const isApiRequest = req.path.startsWith('/api/') || req.originalUrl.startsWith('/api/');
 
-    if (!token || !sessions.has(token)) {
-        // For HTML requests, redirect to login
-        if (!isApiRequest && req.accepts('html')) {
-            return res.redirect('/login.html');
+        const session = await getSession(token);
+        if (!session) {
+            if (!isApiRequest && req.accepts('html')) {
+                return res.redirect('/login.html');
+            }
+            return res.status(401).json({ error: 'Authentication required.' });
         }
-        return res.status(401).json({ error: 'Authentication required.' });
-    }
 
-    const session = sessions.get(token);
-    if (Date.now() > session.expiresAt) {
-        sessions.delete(token);
-        if (!isApiRequest && req.accepts('html')) {
-            return res.redirect('/login.html');
-        }
-        return res.status(401).json({ error: 'Session expired.' });
+        req.user = {
+            userId: session.userId,
+            registration_number: session.registration_number,
+            name: session.name,
+            role: session.role,
+            assigned_branch_id: session.assigned_branch_id,
+            active_branch_id: session.active_branch_id,
+            permissions: session.permissions || []
+        };
+        next();
+    } catch (err) {
+        next(err);
     }
-
-    req.user = { 
-        userId: session.userId,
-        registration_number: session.registration_number,
-        name: session.name,
-        role: session.role,
-        assigned_branch_id: session.assigned_branch_id,
-        active_branch_id: session.active_branch_id,
-        permissions: session.permissions || []
-    };
-    next();
 };
 
 /**
@@ -260,21 +373,31 @@ const requireAdmin = (req, res, next) => {
 const refreshPermissions = async (req, res) => {
     try {
         const token = req.cookies?.session_token;
-        if (!token || !sessions.has(token)) {
+        const session = await getSession(token);
+        if (!session) {
             return res.status(401).json({ error: 'Not authenticated.' });
         }
-        const session = sessions.get(token);
+
         const [permsResult] = await db.query('SELECT permission_key FROM staff_permissions WHERE staff_id = $1', [session.userId]);
-        session.permissions = permsResult.map(p => p.permission_key);
-        
-        // update user role & branch just in case
+        const permissions = permsResult.map(p => p.permission_key);
+
+        // Update user role & branch just in case
+        let role = session.role;
+        let assignedBranchId = session.assigned_branch_id;
         const [users] = await db.query('SELECT role, branch_id FROM staff WHERE id = $1', [session.userId]);
         if (users.length > 0) {
-            session.role = users[0].role;
-            session.branch_id = users[0].branch_id;
+            role = users[0].role;
+            assignedBranchId = users[0].branch_id;
         }
 
-        res.json({ success: true, permissions: session.permissions });
+        await db.query(
+            `UPDATE user_sessions
+             SET permissions = $1::jsonb, role = $2, assigned_branch_id = $3
+             WHERE token = $4`,
+            [JSON.stringify(permissions), role, assignedBranchId, token]
+        );
+
+        res.json({ success: true, permissions });
     } catch (err) {
         console.error('Refresh permissions error:', err);
         res.status(500).json({ error: 'Internal server error.' });
@@ -283,19 +406,18 @@ const refreshPermissions = async (req, res) => {
 
 /**
  * POST /api/auth/switch-branch
- * Admins only: updates the active_branch_id in the session
+ * Admins only: updates the active_branch_id in the persisted session
  */
 const switchBranch = async (req, res) => {
     try {
         const { branch_id } = req.body;
         const token = req.cookies?.session_token;
+        const session = await getSession(token);
 
-        if (!token || !sessions.has(token)) {
+        if (!session) {
             return res.status(401).json({ error: 'Not authenticated.' });
         }
-        
-        const session = sessions.get(token);
-        
+
         // Ensure user is an admin
         const role = (session.role || '').toUpperCase();
         if (role !== 'ADMIN' && role !== 'SUPER ADMIN') {
@@ -313,8 +435,12 @@ const switchBranch = async (req, res) => {
             return res.status(404).json({ error: 'Branch not found.' });
         }
 
-        session.active_branch_id = parsedBranchId;
-        res.json({ success: true, active_branch_id: session.active_branch_id });
+        await db.query(
+            'UPDATE user_sessions SET active_branch_id = $1 WHERE token = $2',
+            [parsedBranchId, token]
+        );
+
+        res.json({ success: true, active_branch_id: parsedBranchId });
     } catch (error) {
         console.error('switchBranch error:', error);
         res.status(500).json({ error: 'Internal server error.' });
@@ -332,7 +458,23 @@ const attachBranchScope = (req, res, next) => {
     next();
 };
 
-module.exports = { 
-    login, checkSession, logout, requireAuth, requireAdmin, checkPermission, refreshPermissions, 
-    switchBranch, attachBranchScope, sessions 
+// Backwards-compatible shim for any legacy code referencing sessions.clear()
+const sessions = {
+    clear: () => { clearAllSessions(); }
+};
+
+module.exports = {
+    login,
+    checkSession,
+    logout,
+    requireAuth,
+    requireAdmin,
+    checkPermission,
+    refreshPermissions,
+    switchBranch,
+    attachBranchScope,
+    getSession,
+    clearAllSessions,
+    ensureSessionsTable,
+    sessions
 };

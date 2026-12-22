@@ -214,3 +214,40 @@ describe('POST /api/auth/switch-branch', () => {
     expect((await admin.get('/api/pharmacies')).body.map(p => p.id)).toEqual([4]);
   });
 });
+
+describe('PostgreSQL session persistence & production endpoints', () => {
+  test('sessions are stored in user_sessions, updated on branch switch, and removed on logout', async () => {
+    const admin = await loginAs('admin');
+    const rows = await q('SELECT token, user_id, active_branch_id FROM user_sessions WHERE user_id = 1');
+    expect(rows.length).toBe(1);
+    expect(rows[0].active_branch_id).toBe(1);
+
+    await admin.post('/api/auth/switch-branch').send({ branch_id: 2 });
+    const afterSwitch = await q('SELECT active_branch_id FROM user_sessions WHERE token = $1', [rows[0].token]);
+    expect(afterSwitch[0].active_branch_id).toBe(2);
+
+    await admin.post('/api/auth/logout');
+    const afterLogout = await q('SELECT token FROM user_sessions WHERE token = $1', [rows[0].token]);
+    expect(afterLogout.length).toBe(0);
+  });
+
+  test('expired persisted sessions are rejected with 401 and deleted', async () => {
+    const admin = await loginAs('admin');
+    await q("UPDATE user_sessions SET expires_at = NOW() - INTERVAL '1 minute' WHERE user_id = 1");
+
+    const res = await admin.get('/api/auth/check');
+    expect(res.status).toBe(401);
+    expect(res.body.authenticated).toBe(false);
+
+    const remaining = await q('SELECT token FROM user_sessions WHERE user_id = 1');
+    expect(remaining.length).toBe(0);
+  });
+
+  test('GET /api/health is public and reports database connected', async () => {
+    const res = await anon().get('/api/health');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ status: 'ok', database: 'connected' });
+    expect(typeof res.body.uptime).toBe('number');
+    expect(app.get('trust proxy')).toBe(1);
+  });
+});

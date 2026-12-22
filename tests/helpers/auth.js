@@ -69,10 +69,14 @@ function anon() {
   return request(app);
 }
 
-/** Clear all in-memory sessions between test files. */
+/**
+ * Sessions are persisted in PostgreSQL (`user_sessions`) and cleared cleanly
+ * by `resetDatabase()` (TRUNCATE ... CASCADE). Keep `clearSessions` as a safe
+ * synchronous no-op so un-awaited `beforeEach`/`afterAll` callers never race
+ * with `resetDatabase()` or `closeDb()`.
+ */
 function clearSessions() {
-  const { sessions } = require('../../controllers/authController');
-  sessions.clear();
+  // Persisted sessions in user_sessions are truncated by resetDatabase().
 }
 
 module.exports = { app, request, loginAs, loginAsRole, regFor, anon, clearSessions };
