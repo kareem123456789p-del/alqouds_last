@@ -3,10 +3,10 @@ let allInventory = []; // Store inventory globally for search
 
 // Cards Configuration (Translated)
 const dashboardCards = [
-    { title: 'Transfer Console', desc: 'Inter-warehouse stock transfers', icon: 'fa-arrow-right-arrow-left', color: '#fff7ed', iconColor: '#f97316', action: "window.location.href='transfer.html'" },
-    { title: 'اللوازم الطبية', desc: 'إدارة العناصر والكتالوج', icon: 'fa-box-medical', color: '#fff7ed', iconColor: '#ea580c', action: "window.location.href='products.html'" },
-    { title: 'المستودع', desc: 'المواقع والتخزين', icon: 'fa-warehouse', color: '#eff6ff', iconColor: '#3b82f6', action: "window.location.href='warehouse.html'", cssClass: 'warehouse-card' },
-    { title: 'المخزون', desc: 'تتبع المستويات المباشر', icon: 'fa-chart-line', color: '#f0fdf4', iconColor: '#16a34a', action: "window.location.href='inventory.html'", cssClass: 'inventory-card' },
+    { title: 'التحويلات بين المخازن', desc: 'Inter-warehouse stock transfers', icon: 'fa-arrow-right-arrow-left', color: '#fff7ed', iconColor: '#f97316', action: "window.location.href='transfer.html'" },
+    { title: 'تعريف الأصناف', desc: 'إدارة العناصر والكتالوج', icon: 'fa-box-medical', color: '#fff7ed', iconColor: '#ea580c', action: "window.location.href='products.html'" },
+    { title: 'المخازن', desc: 'المواقع والتخزين', icon: 'fa-warehouse', color: '#eff6ff', iconColor: '#3b82f6', action: "window.location.href='warehouse.html'", cssClass: 'warehouse-card' },
+    { title: 'تتبع المخازن', desc: 'تتبع المستويات المباشر', icon: 'fa-chart-line', color: '#f0fdf4', iconColor: '#16a34a', action: "window.location.href='inventory.html'", cssClass: 'inventory-card' },
     { title: 'الأطباء', desc: 'قاعدة بيانات الواصفين', icon: 'fa-user-doctor', color: '#fafaf9', iconColor: '#0ea5e9', action: "window.location.href='doctors.html'", cssClass: 'doctors-card' },
 
     { title: 'الصيدلية', desc: 'وحدات الصرف', icon: 'fa-pills', color: '#fff1f2', iconColor: '#e11d48', action: "window.location.href='pharmacy_directory.html'" },
