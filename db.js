@@ -1,8 +1,12 @@
 const { Pool } = require('pg');
 require('dotenv').config();
 
+const connectionString = process.env.DATABASE_URL || 'postgresql://postgres@127.0.0.1:5433/alquods_db';
+const isLocalDb = /localhost|127\.0\.0\.1|::1/i.test(connectionString);
+
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL || 'postgresql://postgres@127.0.0.1:5433/alquods_db',
+    connectionString,
+    ...(isLocalDb ? {} : { ssl: { rejectUnauthorized: false } }),
 });
 
 pool.on('error', (err) => {
