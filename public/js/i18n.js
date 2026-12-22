@@ -29,7 +29,7 @@
 
             // Main Index / Overview
             dashTitle: 'لوحة التحكم الرئيسية',
-            transferConsoleTitle: 'التحويلات بين الفروع',
+            transferConsoleTitle: 'التحويلات بين المخازن',
             transferConsoleDesc: 'تحويل المخزون بين الفروع والمستودعات',
             backToDashboard: 'العودة إلى لوحة التحكم',
             doctorDirTitle: 'مركز القدس - دليل الأطباء والعيادات',
@@ -171,7 +171,7 @@
 
             // Main Index / Overview
             dashTitle: 'DASHBOURD',
-            transferConsoleTitle: 'Transfer Console',
+            transferConsoleTitle: 'التحويلات بين المخازن',
             transferConsoleDesc: 'Inter-warehouse stock transfers',
             backToDashboard: 'Back to Dashboard',
             doctorDirTitle: 'Al-Quds Center - Doctor Directory',
