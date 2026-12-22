@@ -14,7 +14,9 @@
     "test:coverage": "jest --runInBand --coverage",
     "test:mutation": "stryker run",
     "test:db": "node scripts/test-db.js",
-    "test:db:reset": "node scripts/test-db.js --reset"
+    "test:db:reset": "node scripts/test-db.js --reset",
+    "db:export": "node db/export.js",
+    "db:deploy": "node db/deploy.js"
   },
   "dependencies": {
     "arabic-reshaper": "^1.1.0",
