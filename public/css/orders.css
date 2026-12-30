@@ -635,11 +635,47 @@ body {
     color: #94a3b8;
 }
 
-/* Profit Margin Input — prevent clipping of numbers/% sign */
-#profit-margin-input {
-    min-width: 90px;
+/* Profit Margin & Selling Price Inputs — prevent clipping and keep entry row responsive */
+.order-item-entry-row {
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+.order-item-entry-row .form-group {
+    min-width: 0;
+}
+
+.order-item-entry-row .form-group.flex-2 {
+    flex: 2 1 145px;
+}
+
+.order-item-entry-row .form-group.flex-1 {
+    flex: 1 1 88px;
+}
+
+.order-item-entry-row .form-group.order-qty-group {
+    flex: 0.8 1 70px;
+}
+
+#profit-margin-input,
+#selling-price-input {
+    min-width: 88px;
     width: 100%;
-    padding: 6px 10px 6px 2.5rem;
+    height: 42px;
+    padding: 0.65rem 0.75rem 0.65rem 2.25rem;
     font-size: 14px;
     box-sizing: border-box;
+}
+
+.order-item-entry-row .input-icon i {
+    left: 0.75rem;
+}
+
+.order-item-entry-row #order-unit,
+.order-item-entry-row #item-qty {
+    height: 42px;
+}
+
+.order-item-entry-row .btn-dark {
+    white-space: nowrap;
 }
