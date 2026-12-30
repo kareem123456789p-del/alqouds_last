@@ -13,20 +13,318 @@ let productChoices;
 // Stores the supplier cost price fetched from DB when a product is selected.
 // Each cart item SNAPSHOTS this at add-time — frozen and immutable per row.
 let currentCostPrice = 0;
+let selectedBaseCost = 0;
+let isSyncing = false;
+let productSelectionSeq = 0;
 
-document.addEventListener('DOMContentLoaded', () => {
-    loadClients();
-    loadWarehouses();
-    // Products will now load dynamically AFTER a warehouse is selected
-    loadOrders();
+function roundTwo(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0;
+    const sign = num < 0 ? -1 : 1;
+    const rounded = sign * (Math.round((Math.abs(num) + Number.EPSILON) * 100) / 100);
+    return Object.is(rounded, -0) ? 0 : rounded;
+}
 
-    // Setup today's date for expected delivery
-    const today = new Date().toISOString().split('T')[0];
-    document.getElementById('expected-delivery').value = today;
+function formatMarginPercent(marginPct) {
+    const num = Number(marginPct);
+    if (!Number.isFinite(num)) return '';
+    return String(roundTwo(num));
+}
 
-    // NOTE: changing the margin input does NOT reprice existing rows.
-    // It only affects the NEXT item added to the cart.
-});
+function calculateSellingPriceFromMargin(baseCost, marginPct) {
+    const cost = Number(baseCost);
+    const margin = Number(marginPct);
+    if (!Number.isFinite(cost) || cost < 0 || !Number.isFinite(margin)) {
+        return null;
+    }
+    const selling = cost * (1 + margin / 100);
+    if (!Number.isFinite(selling) || selling < 0) {
+        return null;
+    }
+    return roundTwo(selling);
+}
+
+function calculateMarginFromSellingPrice(baseCost, sellingPrice) {
+    const cost = Number(baseCost);
+    const selling = Number(sellingPrice);
+    if (!Number.isFinite(cost) || cost <= 0 || !Number.isFinite(selling) || selling < 0) {
+        return null;
+    }
+    const margin = ((selling - cost) / cost) * 100;
+    if (!Number.isFinite(margin)) {
+        return null;
+    }
+    return roundTwo(margin);
+}
+
+function getSelectedUnitFactor(product) {
+    const unitSelect = typeof document !== 'undefined' ? document.getElementById('order-unit') : null;
+    if (unitSelect && unitSelect.value === 'BULK') {
+        return parseInt(product?.conversion_factor, 10) || 1;
+    }
+    return 1;
+}
+
+function resolveSelectedBaseCost() {
+    const productSelect = typeof document !== 'undefined' ? document.getElementById('product-select') : null;
+    const productId = productSelect ? productSelect.value : '';
+    if (!productId) {
+        selectedBaseCost = 0;
+        return 0;
+    }
+    const product = products.find(p => p.id == productId);
+    if (!product) {
+        selectedBaseCost = 0;
+        return 0;
+    }
+
+    const factor = getSelectedUnitFactor(product);
+    const batchSelect = document.getElementById('item-batch-select');
+    const selectedBatchVal = batchSelect ? batchSelect.value : 'AUTO';
+
+    let effectiveCostPerBase = Number(currentCostPrice) || 0;
+    if (selectedBatchVal && selectedBatchVal !== 'AUTO') {
+        const batchId = parseInt(selectedBatchVal, 10);
+        const batches = typeof window !== 'undefined' && Array.isArray(window.currentBatches) ? window.currentBatches : [];
+        const batch = batches.find(b => b.id == batchId);
+        if (batch && batch.unit_price !== undefined && batch.unit_price !== null) {
+            effectiveCostPerBase = parseFloat(batch.unit_price) || 0;
+        }
+    }
+
+    selectedBaseCost = roundTwo(effectiveCostPerBase * factor);
+    return selectedBaseCost;
+}
+
+function syncSellingPriceFromMargin() {
+    if (isSyncing || typeof document === 'undefined') return;
+    const productSelect = document.getElementById('product-select');
+    const marginInput = document.getElementById('profit-margin-input');
+    const sellingInput = document.getElementById('selling-price-input');
+    if (!sellingInput) return;
+
+    isSyncing = true;
+    try {
+        const productId = productSelect ? productSelect.value : '';
+        if (!productId) {
+            selectedBaseCost = 0;
+            sellingInput.value = '';
+            return;
+        }
+
+        const baseCost = resolveSelectedBaseCost();
+        const rawMargin = marginInput ? marginInput.value.trim() : '';
+        if (rawMargin === '') {
+            sellingInput.value = '';
+            return;
+        }
+        const marginVal = parseFloat(rawMargin);
+        if (!Number.isFinite(marginVal)) {
+            sellingInput.value = '';
+            return;
+        }
+
+        const sellingPrice = calculateSellingPriceFromMargin(baseCost, marginVal);
+        sellingInput.value = sellingPrice !== null ? sellingPrice.toFixed(2) : '';
+    } finally {
+        isSyncing = false;
+    }
+}
+
+function syncMarginFromSellingPrice() {
+    if (isSyncing || typeof document === 'undefined') return;
+    const productSelect = document.getElementById('product-select');
+    const marginInput = document.getElementById('profit-margin-input');
+    const sellingInput = document.getElementById('selling-price-input');
+    if (!marginInput || !sellingInput) return;
+
+    isSyncing = true;
+    try {
+        const rawSelling = sellingInput.value.trim();
+        if (rawSelling === '') {
+            return;
+        }
+        const sellingVal = parseFloat(rawSelling);
+        if (!Number.isFinite(sellingVal) || sellingVal < 0) {
+            return;
+        }
+
+        const productId = productSelect ? productSelect.value : '';
+        if (!productId) {
+            return;
+        }
+
+        const baseCost = resolveSelectedBaseCost();
+        if (baseCost <= 0) {
+            marginInput.value = '0';
+            return;
+        }
+
+        const marginPct = calculateMarginFromSellingPrice(baseCost, sellingVal);
+        if (marginPct !== null) {
+            marginInput.value = formatMarginPercent(marginPct);
+        }
+    } finally {
+        isSyncing = false;
+    }
+}
+
+function resetItemSelectionFields() {
+    productSelectionSeq++;
+    currentCostPrice = 0;
+    selectedBaseCost = 0;
+    if (typeof window !== 'undefined') {
+        window.currentBatches = [];
+    }
+    if (typeof document === 'undefined') return;
+
+    const unitSelect = document.getElementById('order-unit');
+    if (unitSelect) {
+        unitSelect.innerHTML = '<option value="BASE">وحدة</option>';
+        unitSelect.value = 'BASE';
+    }
+
+    const batchSelect = document.getElementById('item-batch-select');
+    if (batchSelect) {
+        batchSelect.innerHTML = '<option value="" disabled selected>اختر الصنف أولاً...</option>';
+        batchSelect.disabled = true;
+    }
+
+    isSyncing = true;
+    try {
+        const sellingInput = document.getElementById('selling-price-input');
+        if (sellingInput) sellingInput.value = '';
+    } finally {
+        isSyncing = false;
+    }
+}
+
+async function refreshAutoFifoCostForCurrentQty(expectedSeq) {
+    if (typeof document === 'undefined') return false;
+    const productSelect = document.getElementById('product-select');
+    const warehouseSelect = document.getElementById('warehouse-select');
+    const batchSelect = document.getElementById('item-batch-select');
+    const qtyEl = document.getElementById('item-qty');
+
+    const productId = productSelect ? productSelect.value : '';
+    const warehouseId = warehouseSelect ? warehouseSelect.value : '';
+    if (!productId || !warehouseId) return false;
+    if (batchSelect && batchSelect.value && batchSelect.value !== 'AUTO') return false;
+
+    const product = products.find(p => p.id == productId);
+    if (!product) return false;
+
+    const factor = getSelectedUnitFactor(product);
+    const qty = Math.max(parseInt(qtyEl?.value, 10) || 1, 1);
+    const baseQty = qty * factor;
+
+    try {
+        const costRes = await fetch(`/api/orders/product/${product.id}/cost-price?warehouse_id=${encodeURIComponent(warehouseId)}&qty=${baseQty}&include_layers=1`);
+        if (expectedSeq !== productSelectionSeq) return false;
+        if (costRes.ok) {
+            const costData = await costRes.json();
+            const fetchedCost = parseFloat(costData.cost_price) || 0;
+            if (fetchedCost !== currentCostPrice) {
+                currentCostPrice = fetchedCost;
+                return true;
+            }
+        }
+    } catch (err) {
+        console.warn('Could not refresh FIFO layer cost:', err);
+    }
+    return false;
+}
+
+async function handleUnitChange() {
+    syncSellingPriceFromMargin();
+    const batchSelect = document.getElementById('item-batch-select');
+    const isAuto = !batchSelect || !batchSelect.value || batchSelect.value === 'AUTO';
+    const batches = typeof window !== 'undefined' && Array.isArray(window.currentBatches) ? window.currentBatches : [];
+    if (isAuto && batches.length > 1) {
+        const seq = ++productSelectionSeq;
+        const changed = await refreshAutoFifoCostForCurrentQty(seq);
+        if (changed && seq === productSelectionSeq) {
+            syncSellingPriceFromMargin();
+        }
+    }
+}
+
+async function handleBatchChange() {
+    syncSellingPriceFromMargin();
+    const batchSelect = document.getElementById('item-batch-select');
+    const isAuto = !batchSelect || !batchSelect.value || batchSelect.value === 'AUTO';
+    const batches = typeof window !== 'undefined' && Array.isArray(window.currentBatches) ? window.currentBatches : [];
+    if (isAuto && batches.length > 1) {
+        const seq = ++productSelectionSeq;
+        const changed = await refreshAutoFifoCostForCurrentQty(seq);
+        if (changed && seq === productSelectionSeq) {
+            syncSellingPriceFromMargin();
+        }
+    }
+}
+
+async function handleQtyChange() {
+    const batchSelect = document.getElementById('item-batch-select');
+    const isAuto = !batchSelect || !batchSelect.value || batchSelect.value === 'AUTO';
+    const batches = typeof window !== 'undefined' && Array.isArray(window.currentBatches) ? window.currentBatches : [];
+    if (isAuto && batches.length > 1) {
+        const seq = ++productSelectionSeq;
+        const changed = await refreshAutoFifoCostForCurrentQty(seq);
+        if (changed && seq === productSelectionSeq) {
+            syncSellingPriceFromMargin();
+        }
+    }
+}
+
+function initOrderEntryPricing() {
+    if (typeof document === 'undefined') return;
+    const marginInput = document.getElementById('profit-margin-input');
+    const sellingInput = document.getElementById('selling-price-input');
+    const unitSelect = document.getElementById('order-unit');
+    const batchSelect = document.getElementById('item-batch-select');
+    const qtyInput = document.getElementById('item-qty');
+
+    if (marginInput && !marginInput.dataset.syncBound) {
+        marginInput.addEventListener('input', syncSellingPriceFromMargin);
+        marginInput.dataset.syncBound = '1';
+    }
+    if (sellingInput && !sellingInput.dataset.syncBound) {
+        sellingInput.addEventListener('input', syncMarginFromSellingPrice);
+        sellingInput.dataset.syncBound = '1';
+    }
+    if (unitSelect && !unitSelect.dataset.syncBound) {
+        unitSelect.addEventListener('change', handleUnitChange);
+        unitSelect.dataset.syncBound = '1';
+    }
+    if (batchSelect && !batchSelect.dataset.syncBound) {
+        batchSelect.addEventListener('change', handleBatchChange);
+        batchSelect.dataset.syncBound = '1';
+    }
+    if (qtyInput && !qtyInput.dataset.syncBound) {
+        qtyInput.addEventListener('input', handleQtyChange);
+        qtyInput.addEventListener('change', handleQtyChange);
+        qtyInput.dataset.syncBound = '1';
+    }
+}
+
+if (typeof document !== 'undefined') {
+    document.addEventListener('DOMContentLoaded', () => {
+        loadClients();
+        loadWarehouses();
+        // Products will now load dynamically AFTER a warehouse is selected
+        loadOrders();
+
+        // Setup today's date for expected delivery
+        const today = new Date().toISOString().split('T')[0];
+        const deliveryEl = document.getElementById('expected-delivery');
+        if (deliveryEl) deliveryEl.value = today;
+
+        initOrderEntryPricing();
+
+        // NOTE: changing the margin input does NOT reprice existing rows.
+        // It only affects the NEXT item added to the cart.
+    });
+}
 
 /* ── Load Data ──────────────────────────────── */
 async function loadClients() {
@@ -107,6 +405,7 @@ async function loadWarehouses() {
 
 async function handleWarehouseSelect(warehouseId) {
     // DO NOT Clear product cart since we now allow cross-warehouse checkout
+    resetItemSelectionFields();
 
     const productSelect = document.getElementById('product-select');
 
@@ -116,6 +415,8 @@ async function handleWarehouseSelect(warehouseId) {
 
     productSelect.innerHTML = '<option value="" disabled selected>جاري تحميل المخزون...</option>';
     productSelect.disabled = true;
+
+    if (!warehouseId) return;
 
     try {
         const res = await fetch(`/api/warehouse/${warehouseId}/inventory`);
@@ -161,34 +462,15 @@ async function handleWarehouseSelect(warehouseId) {
 }
 
 async function handleProductSelect(productId) {
-    if (!productId) return;
+    if (!productId) {
+        resetItemSelectionFields();
+        return;
+    }
+    const seq = ++productSelectionSeq;
     const product = products.find(prod => prod.id == productId);
     console.log('Selected Product Object in Orders:', product);
 
     const warehouseId = document.getElementById('warehouse-select')?.value || '';
-    const qtyEl = document.getElementById('item-qty');
-    const previewQty = Math.max(parseInt(qtyEl?.value, 10) || 1, 1);
-
-    // ── Fetch branch/warehouse FIFO cost preview from the DB ─────────────────
-    currentCostPrice = 0; // reset before fetching
-    if (product) {
-        try {
-            const qs = warehouseId
-                ? `?warehouse_id=${encodeURIComponent(warehouseId)}&qty=${previewQty}&include_layers=1`
-                : `?qty=${previewQty}&include_layers=1`;
-            const costRes = await fetch(`/api/orders/product/${product.id}/cost-price${qs}`);
-            if (costRes.ok) {
-                const costData = await costRes.json();
-                currentCostPrice = parseFloat(costData.cost_price) || 0;
-                console.log(`FIFO Cost preview for "${product.name}": ${currentCostPrice}`);
-            } else {
-                console.warn('Could not fetch cost price, falling back to 0.');
-            }
-        } catch (err) {
-            console.error('Cost price fetch error:', err);
-        }
-    }
-
     const unitSelect = document.getElementById('order-unit');
     if (unitSelect && product) {
         unitSelect.innerHTML = '';
@@ -200,18 +482,51 @@ async function handleProductSelect(productId) {
         unitSelect.value = 'BASE';
     }
 
-    // Fetch batches explicitly in FIFO order
     const batchSelect = document.getElementById('item-batch-select');
     if (batchSelect && product && warehouseId) {
         batchSelect.innerHTML = '<option value="" disabled selected>Loading batches...</option>';
         batchSelect.disabled = true;
+    }
 
+    const qtyEl = document.getElementById('item-qty');
+    const factor = getSelectedUnitFactor(product);
+    const previewQty = Math.max(parseInt(qtyEl?.value, 10) || 1, 1) * factor;
+
+    // ── Fetch branch/warehouse FIFO cost preview from the DB ─────────────────
+    currentCostPrice = 0; // reset before fetching
+    selectedBaseCost = 0;
+    if (typeof window !== 'undefined') window.currentBatches = [];
+    if (product) {
+        try {
+            const qs = warehouseId
+                ? `?warehouse_id=${encodeURIComponent(warehouseId)}&qty=${previewQty}&include_layers=1`
+                : `?qty=${previewQty}&include_layers=1`;
+            const costRes = await fetch(`/api/orders/product/${product.id}/cost-price${qs}`);
+            if (seq !== productSelectionSeq) return;
+            if (costRes.ok) {
+                const costData = await costRes.json();
+                currentCostPrice = parseFloat(costData.cost_price) || 0;
+                console.log(`FIFO Cost preview for "${product.name}": ${currentCostPrice}`);
+            } else {
+                console.warn('Could not fetch cost price, falling back to 0.');
+            }
+        } catch (err) {
+            if (seq !== productSelectionSeq) return;
+            console.error('Cost price fetch error:', err);
+        }
+    }
+
+    syncSellingPriceFromMargin();
+
+    // Fetch batches explicitly in FIFO order
+    if (batchSelect && product && warehouseId) {
         try {
             const res = await fetch(`/api/inventory/batches/${warehouseId}/${product.id}`);
+            if (seq !== productSelectionSeq) return;
             if (!res.ok) throw new Error('Network error querying batches');
             const batches = await res.json();
 
-            window.currentBatches = batches; // Track globally for add item limits
+            if (typeof window !== 'undefined') window.currentBatches = batches; // Track globally for add item limits
             batchSelect.innerHTML = '<option value="AUTO">AUTO (FIFO Rollover)</option>';
 
             if (batches && batches.length > 0) {
@@ -226,12 +541,17 @@ async function handleProductSelect(productId) {
             batchSelect.disabled = false;
             batchSelect.selectedIndex = 0; // Select AUTO
         } catch (err) {
+            if (seq !== productSelectionSeq) return;
             console.error('Batch fetch err:', err);
-            window.currentBatches = [];
+            if (typeof window !== 'undefined') window.currentBatches = [];
             batchSelect.innerHTML = '<option value="AUTO">AUTO (FIFO Rollover)</option>';
             batchSelect.disabled = false;
+            batchSelect.selectedIndex = 0;
         }
     }
+
+    if (seq !== productSelectionSeq) return;
+    syncSellingPriceFromMargin();
 }
 
 /* ── Pagination State ───────────────────────── */
@@ -282,10 +602,24 @@ async function addOrderItem() {
     const warehouseName = warehouseSelect.options[warehouseSelect.selectedIndex].text;
 
     const productId = productSelect.value;
-    const qty = parseInt(qtyInput.value);
+    const qty = parseInt(qtyInput.value, 10);
 
     const marginInput = document.getElementById('profit-margin-input');
-    let marginVal = parseFloat(marginInput.value);
+    const sellingInput = document.getElementById('selling-price-input');
+    const marginRaw = marginInput ? marginInput.value.trim() : '';
+    const sellingRaw = sellingInput ? sellingInput.value.trim() : '';
+    const marginVal = marginRaw === '' ? NaN : parseFloat(marginRaw);
+    const sellingVal = sellingRaw === '' ? NaN : parseFloat(sellingRaw);
+
+    if (!productId || isNaN(qty) || qty <= 0) {
+        alert('Please select a valid product and quantity.');
+        return;
+    }
+
+    if (sellingInput && (sellingRaw === '' || !Number.isFinite(sellingVal) || sellingVal < 0)) {
+        alert('Please enter a valid non-negative Selling Price.');
+        return;
+    }
 
     // Prevent negative numbers and invalid inputs
     if (isNaN(marginVal) || marginVal < 0) {
@@ -294,11 +628,6 @@ async function addOrderItem() {
     }
     const margin = marginVal / 100.0; // e.g. 12.5 -> 0.125
 
-    if (!productId || isNaN(qty) || qty <= 0) {
-        alert('Please select a valid product and quantity.');
-        return;
-    }
-
     const product = products.find(p => p.id == productId);
     if (!product) return;
 
@@ -306,11 +635,10 @@ async function addOrderItem() {
 
     const availableStock = product.quantity || 0;
     const unitSelect = document.getElementById('order-unit');
-    let factor = 1;
+    const factor = getSelectedUnitFactor(product);
     let unitLabel = product.base_uom_name || 'Unit';
 
     if (unitSelect && unitSelect.value === 'BULK') {
-        factor = parseInt(product.conversion_factor) || 1;
         unitLabel = product.bulk_uom_name || 'Bulk Unit';
     }
 
@@ -324,11 +652,12 @@ async function addOrderItem() {
 
     const batchSelect = document.getElementById('item-batch-select');
     const selectedBatchId = batchSelect ? batchSelect.value : 'AUTO';
-    const finalInventoryId = selectedBatchId === 'AUTO' ? null : parseInt(selectedBatchId);
+    const finalInventoryId = selectedBatchId === 'AUTO' ? null : parseInt(selectedBatchId, 10);
 
     // Strict batch limit checking
     if (finalInventoryId) {
-        const batch = window.currentBatches?.find(b => b.id === finalInventoryId);
+        const batches = typeof window !== 'undefined' && Array.isArray(window.currentBatches) ? window.currentBatches : [];
+        const batch = batches.find(b => b.id === finalInventoryId);
         if (batch) {
             if (baseQty > batch.current_stock) {
                 alert(`Insufficient stock in this specific batch. You requested ${qty} ${unitLabel} (${baseQty} base units), but only ${batch.current_stock} base units are available in Batch ${batch.batch_number || batch.id}. Please adjust the quantity and add the remainder from another batch as a separate line item.`);
@@ -343,7 +672,8 @@ async function addOrderItem() {
 
     let effectiveCostPerBase = currentCostPrice;
     if (finalInventoryId) {
-        const selectedBatch = window.currentBatches?.find(b => b.id === finalInventoryId);
+        const batches = typeof window !== 'undefined' && Array.isArray(window.currentBatches) ? window.currentBatches : [];
+        const selectedBatch = batches.find(b => b.id === finalInventoryId);
         if (selectedBatch && selectedBatch.unit_price !== undefined && selectedBatch.unit_price !== null) {
             effectiveCostPerBase = parseFloat(selectedBatch.unit_price) || 0;
         }
@@ -359,14 +689,16 @@ async function addOrderItem() {
         }
     }
 
-    const basePrice = effectiveCostPerBase * factor; // weighted FIFO cost adjusted for bulk factor
-    const unitPrice = basePrice * (1 + margin);      // selling price = FIFO cost * (1 + margin%)
+    const basePrice = roundTwo(effectiveCostPerBase * factor); // weighted FIFO cost adjusted for bulk factor
+    const unitPrice = (sellingInput && Number.isFinite(sellingVal))
+        ? roundTwo(sellingVal)
+        : roundTwo(basePrice * (1 + margin));
 
     if (existing) {
         existing.qty += qty;
         existing.base_qty += baseQty;
         // Strict limit check again before appending!
-        if (finalInventoryId && window.currentBatches) {
+        if (finalInventoryId && typeof window !== 'undefined' && window.currentBatches) {
             const batch = window.currentBatches.find(b => b.id === finalInventoryId);
             if (batch && existing.base_qty > batch.current_stock) {
                 alert(`Combining this brings your total to ${existing.base_qty} base units, which exceeds the ${batch.current_stock} available in this batch.`);
@@ -376,12 +708,12 @@ async function addOrderItem() {
             }
         }
 
-        // Refresh weighted FIFO price if rolling across layers in AUTO mode
-        if (!finalInventoryId) {
+        // Refresh weighted FIFO price only when rolling across different-cost layers in AUTO mode
+        if (!finalInventoryId && basePrice > 0 && existing.base_price > 0 && basePrice !== existing.base_price) {
             existing.base_price = basePrice;
-            existing.unit_price = basePrice * (1 + (existing.profit_margin ?? margin));
+            existing.unit_price = roundTwo(basePrice * (1 + (existing.profit_margin ?? margin)));
         }
-        existing.subtotal = existing.qty * existing.unit_price;
+        existing.subtotal = roundTwo(existing.qty * existing.unit_price);
     } else {
         const batchDisplay = batchSelect && finalInventoryId ? batchSelect.options[batchSelect.selectedIndex].text.split(' - ')[0] : 'AUTO Batch';
         cart.push({
@@ -398,21 +730,19 @@ async function addOrderItem() {
             base_price: basePrice,
             profit_margin: margin,
             unit_price: unitPrice,
-            subtotal: qty * unitPrice
+            subtotal: roundTwo(qty * unitPrice)
         });
     }
 
-    // Reset batch logic to safe default
-    if (batchSelect) batchSelect.selectedIndex = 0;
-
     renderCart();
 
-    // Reset
+    // Reset entry fields cleanly
     if (productChoices) {
         productChoices.setChoiceByValue("");
     } else {
         productSelect.value = '';
     }
+    resetItemSelectionFields();
     qtyInput.value = 1;
 }
 
@@ -447,7 +777,7 @@ function renderCart() {
                    <td style="font-weight:500;">${escHtml(item.name)}</td>
                    <td><span style="font-size: 0.85rem; color: #64748b; background: #f1f5f9; padding: 2px 6px; border-radius: 4px;">${escHtml(item.warehouse_name)}</span></td>
                    <td>${displayQty}</td>
-                   <td>$${item.unit_price.toFixed(2)} <span style="font-size: 0.8em; color: gray;">(${(item.profit_margin * 100).toFixed(0)}%)</span></td>
+                   <td>$${item.unit_price.toFixed(2)} <span style="font-size: 0.8em; color: gray;">(${formatMarginPercent((item.profit_margin || 0) * 100)}%)</span></td>
                    <td style="font-weight:600;">$${item.subtotal.toFixed(2)}</td>
                    <td>
                        <button class="icon-btn" onclick="removeCartItem(${idx})" title="Remove">
@@ -582,6 +912,15 @@ async function submitOrder() {
             } else {
                 document.getElementById('client-select').value = '';
             }
+            if (productChoices) {
+                productChoices.setChoiceByValue("");
+            } else {
+                const prodEl = document.getElementById('product-select');
+                if (prodEl) prodEl.value = '';
+            }
+            resetItemSelectionFields();
+            const qtyEl = document.getElementById('item-qty');
+            if (qtyEl) qtyEl.value = 1;
             document.getElementById('save-order-btn').style.display = 'inline-flex';
         };
 
@@ -1365,4 +1704,40 @@ async function generateReturnPDF(order, items) {
         console.error("PDF Generate Error:", err);
         alert("Failed to generate PDF.");
     }
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+        roundTwo,
+        formatMarginPercent,
+        calculateSellingPriceFromMargin,
+        calculateMarginFromSellingPrice,
+        getSelectedUnitFactor,
+        resolveSelectedBaseCost,
+        syncSellingPriceFromMargin,
+        syncMarginFromSellingPrice,
+        resetItemSelectionFields,
+        handleWarehouseSelect,
+        handleProductSelect,
+        handleUnitChange,
+        handleBatchChange,
+        handleQtyChange,
+        addOrderItem,
+        renderCart,
+        initOrderEntryPricing,
+        _setState: (next) => {
+            if ('products' in next) products = next.products;
+            if ('cart' in next) cart = next.cart;
+            if ('currentCostPrice' in next) currentCostPrice = next.currentCostPrice;
+            if ('selectedBaseCost' in next) selectedBaseCost = next.selectedBaseCost;
+            if ('isSyncing' in next) isSyncing = next.isSyncing;
+        },
+        _getState: () => ({
+            products,
+            cart,
+            currentCostPrice,
+            selectedBaseCost,
+            isSyncing
+        })
+    };
 }
