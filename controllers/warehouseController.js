@@ -11,7 +11,7 @@ const getStats = async (req, res, next) => {
         const warehouseCount = row1?.warehouseCount ?? row1?.warehousecount ?? 0;
 
         const [[row2]] = await pool.execute(`
-            SELECT COALESCE(SUM(wi.current_stock * p.price), 0) AS totalValue
+            SELECT COALESCE(SUM(wi.current_stock * COALESCE(NULLIF(p.price, 0), NULLIF(wi.unit_price, 0), p.purchase_price, 0)), 0) AS totalValue
             FROM warehouse_inventory wi
             LEFT JOIN products p ON p.id = wi.product_id
             WHERE p.is_active = 1 AND p.is_deleted = 0 AND wi.branch_id = ${req.branchId}
@@ -68,7 +68,7 @@ const getWarehouseInventory = async (req, res, next) => {
                 p.id,
                 p.name,
                 p.sku,
-                p.price AS unit_price,
+                COALESCE(NULLIF(p.price, 0), NULLIF(wi.unit_price, 0), p.purchase_price, 0) AS unit_price,
                 COALESCE(wi.expiry_date, p.expiry_date) AS expiry_date,
                 wi.batch_number,
                 wi.current_stock AS quantity,

@@ -277,7 +277,7 @@ async function loadInventory(warehouseId) {
             }
         });
         const specificTotal = items.reduce((sum, item) => sum + (parseFloat(item.unit_price || 0) * parseInt(item.quantity || 0)), 0);
-        document.getElementById('wh-specific-value').textContent = `Total Value: $${specificTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        document.getElementById('wh-specific-value').textContent = `Total Value: ج.م ${specificTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
         // Update badge
         const title = document.getElementById('inventory-panel-title');
